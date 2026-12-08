@@ -126,36 +126,58 @@ report. There is no login; keep it on the LAN.
 
 ### On the Pi hub
 
-The Pi publishes it at `http://<pi>/netaudit/` through the hub's nginx; the
-`location` block and the hub card live in the portmap repository
-(`deploy/nginx/hub.conf`, `hub/projects.json`). The service listens on
-127.0.0.1:8766 only and runs in the same systemd sandbox as portmap.
+The Pi publishes the page at `http://<pi>/netaudit/` through the hub's nginx;
+the `location` block and the hub card live in the portmap repository
+(`deploy/nginx/hub.conf`, `hub/projects.json`). Two services, both from
+`deploy/`, share the folder `data/` of the checkout:
 
-Monitoring stays where it runs now: the Pi shows a copy of the database. Once:
+| service | what | privileges |
+|---|---|---|
+| `netaudit-monitor` | `netaudit run` from boot: fping + mtr into `data/DataAudit.db` and `data/audits/` | only `CAP_NET_RAW` (raw ICMP), listens on nothing |
+| `netaudit` | the read-only page on 127.0.0.1:8766 | none; reachable only from the Pi (nginx) |
+
+Both run as the owner of the checkout, with the system read-only except
+`data/`. Splitting them keeps the page, which has no login, away from the one
+privilege the monitor needs.
 
 ```sh
+sudo apt install fping mtr-tiny
 cd ~ && git clone https://github.com/ur-bee-loved/netaudit.git
-sudo ~/netaudit/deploy/install.sh          # creates data/, installs and starts the service
+sudo ~/netaudit/deploy/install.sh --monitor
 ```
 
-Then, on the machine that runs `netaudit run`, whenever you want the Pi up to date:
+The first time, the installer copies the example host lists into
+`data/targets.txt` and `data/mtr_targets.txt` and does **not** start the
+monitor, so no audit records hosts you did not choose. It prints the Pi's
+gateway; edit the lists, then `sudo systemctl start netaudit-monitor`.
+
+- Every start of the monitor (boot, restart, a crash after 30 s) is a new
+  audit. `sudo systemctl restart netaudit-monitor` after editing the hosts.
+- `sudo systemctl stop netaudit-monitor` ends the audit cleanly (SIGTERM).
+- After a `git pull`, run the installer again (without options it also updates
+  the monitor once installed) or restart both services.
+- Log: `journalctl -u netaudit-monitor -f`; the audit folder keeps
+  `fping_raw.log` and `mtr_errors.log` as before.
+
+#### Bringing the laptop's audits along (optional, once)
+
+Stop the monitor first, so it is not writing into the file being replaced:
 
 ```sh
+# on the laptop
 netaudit snapshot /tmp/DataAudit.db
 rsync -t /tmp/DataAudit.db <user>@<pi>:netaudit/data/DataAudit.db
 ```
+```sh
+# on the Pi, before and after the copy
+sudo systemctl stop netaudit-monitor
+sudo systemctl start netaudit-monitor
+```
 
 `snapshot` uses SQLite's backup API, so the copy is consistent even while
-`run` is writing; copying the live file with `cp` or `scp` can catch it half
-written. `rsync` writes to a temporary file and renames it, so the viewer never
-reads a half-copied file either. No restart is needed: every request opens the
-file again.
-
-Why the Pi does not run `fping` itself (yet): `fping` and `mtr` need raw ICMP
-sockets, and the sandbox drops every capability (`CapabilityBoundingSet=`,
-`NoNewPrivileges=yes`), which is what keeps a page without login harmless.
-Running the monitor on the Pi would be a second, separate service with
-`AmbientCapabilities=CAP_NET_RAW` and no web server in it.
+`run` is writing on the laptop; copying the live file with `cp` or `scp` can
+catch it half written. The old audits keep their ids, and the Pi's next audit
+continues the numbering.
 
 ## Tests
 

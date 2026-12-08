@@ -255,3 +255,30 @@ def test_unit_and_installer_agree_on_the_port_and_data_folder():
 
 def test_data_folder_is_ignored_by_git():
     assert "/data/" in (APP / ".gitignore").read_text(encoding="utf-8").splitlines()
+
+
+def test_monitor_unit_keeps_only_raw_sockets_and_shares_the_data_folder():
+    unit = (APP / "deploy" / "netaudit-monitor.service").read_text(encoding="utf-8")
+    viewer = (APP / "deploy" / "netaudit.service").read_text(encoding="utf-8")
+    assert "AmbientCapabilities=CAP_NET_RAW\n" in unit and "CapabilityBoundingSet=CAP_NET_RAW\n" in unit
+    assert "NoNewPrivileges=yes" in unit
+    # Its database is the one the viewer reads.
+    assert "Environment=NW_HOME=/home/pi/netaudit/data" in unit
+    assert "Environment=NW_DB=/home/pi/netaudit/data/DataAudit.db" in viewer
+    assert "ReadWritePaths=/home/pi/netaudit/data" in unit
+    # A service has no login session to ask for a sleep inhibitor.
+    assert "Environment=NW_INHIBITED=1" in unit
+    assert "ExecStart=/usr/bin/python3 /home/pi/netaudit/netaudit.py run" in unit
+    # mtr-packet calls setuid(), which ~@privileged would kill.
+    filters = [line for line in unit.splitlines() if line.startswith("SystemCallFilter=")]
+    assert filters == ["SystemCallFilter=@system-service"] and "SystemCallErrorNumber=EPERM" in unit
+    assert "AF_NETLINK" in unit
+    # The monitor serves nothing; the page keeps no capability.
+    assert "IPAddressAllow" not in unit and "CapabilityBoundingSet=\n" in viewer
+
+
+def test_installer_seeds_the_host_lists_from_examples_that_exist():
+    install = (APP / "deploy" / "install.sh").read_text(encoding="utf-8")
+    for name in ("targets.txt", "mtr_targets.txt"):
+        assert f"copy_example {name}" in install
+        assert (APP / name.replace(".txt", ".example.txt")).is_file()

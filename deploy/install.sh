@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Install netaudit's read-only web viewer as a systemd service on the Pi,
-# started now and on every boot. Run it from the checkout:
+# Install netaudit on the Pi as systemd services, started now and on every
+# boot. Run it from the checkout:
 #
-#   sudo deploy/install.sh [--port N]   install or update, then (re)start it
-#   sudo deploy/install.sh --uninstall  stop and remove it; data/ is kept
+#   sudo deploy/install.sh [--port N]   the read-only web viewer
+#   sudo deploy/install.sh --monitor    the viewer and the monitor (fping + mtr)
+#   sudo deploy/install.sh --uninstall  stop and remove both; data/ is kept
 #
 # The service runs as the owner of this folder, straight from it, so after a
 # "git pull" a "sudo systemctl restart netaudit" is enough. It listens on
@@ -15,6 +16,8 @@ set -euo pipefail
 PROG=${0##*/}
 UNIT=netaudit
 UNIT_FILE=/etc/systemd/system/$UNIT.service
+MONITOR=netaudit-monitor
+MONITOR_FILE=/etc/systemd/system/$MONITOR.service
 DEFAULT_PORT=8766
 APP_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 
@@ -23,8 +26,12 @@ note() { echo "$PROG: $*"; }
 
 usage() {
     cat <<EOF
-usage: sudo $0 [--port N]    install or update the service and (re)start it
-       sudo $0 --uninstall   stop and remove the service; data/ is kept
+usage: sudo $0 [--port N] [--monitor]   install or update and (re)start
+       sudo $0 --uninstall              stop and remove both services; data/ is kept
+
+  --port N    port of the viewer on 127.0.0.1 (default $DEFAULT_PORT)
+  --monitor   also run the monitor, "netaudit run", as $MONITOR; once
+              installed it is updated on every later run of this script
 EOF
 }
 
@@ -76,8 +83,8 @@ install_service() {
     if [[ -f $APP_DIR/data/DataAudit.db ]]; then
         note "database: $APP_DIR/data/DataAudit.db"
     else
-        note "no data/DataAudit.db yet: the page says so until you copy one there" \
-             "(see 'Web viewer' in README.md); no restart is needed after copying"
+        note "no data/DataAudit.db yet: the page says so until the monitor's first audit" \
+             "or until you copy a database there (see README.md); no restart is needed"
     fi
     [[ $port == "$DEFAULT_PORT" ]] || note "the hub's nginx block expects port $DEFAULT_PORT: change its proxy_pass to $port"
     echo
@@ -86,20 +93,83 @@ install_service() {
     echo "Status: systemctl status $UNIT    Log: journalctl -u $UNIT -f"
 }
 
-uninstall_service() {
-    if [[ ! -f $UNIT_FILE ]]; then
-        note "the service is not installed"
+# copy_example NAME USER: data/NAME from NAME's example, if missing. Prints 1 when it copied.
+copy_example() {
+    local name=$1 user=$2 group
+    group=$(stat -c %G -- "$APP_DIR")
+    if [[ -f $APP_DIR/data/$name ]]; then
+        echo 0
+    else
+        install -o "$user" -g "$group" -m 0640 "$APP_DIR/${name%.txt}.example.txt" "$APP_DIR/data/$name"
+        echo 1
+    fi
+}
+
+install_monitor() {
+    local user=$1 missing="" c
+    for c in fping mtr; do
+        command -v "$c" >/dev/null || missing+=" $c"
+    done
+    [[ -z $missing ]] || die "missing:$missing; install them with: sudo apt install fping mtr-tiny"
+
+    local new
+    new=$(copy_example targets.txt "$user")
+    copy_example mtr_targets.txt "$user" >/dev/null
+
+    sed -e "s|^User=.*|User=$user|" \
+        -e "s|/home/pi/netaudit|$APP_DIR|g" \
+        "$APP_DIR/deploy/$MONITOR.service" >"$MONITOR_FILE.tmp"
+    chmod 0644 "$MONITOR_FILE.tmp"
+    mv -f "$MONITOR_FILE.tmp" "$MONITOR_FILE"
+    systemctl daemon-reload
+    systemctl enable --quiet "$MONITOR"
+
+    echo
+    if [[ $new == 1 ]]; then
+        note "created $APP_DIR/data/targets.txt and mtr_targets.txt from the examples;" \
+             "the monitor is enabled but NOT started, so no audit records the example hosts"
+        local gw
+        gw=$(ip route show default 2>/dev/null | awk '{print $3; exit}')
+        [[ -z $gw ]] || note "this machine's gateway is $gw; the example assumes 192.168.1.1"
+        echo "Edit the hosts, then start it:"
+        echo "  nano $APP_DIR/data/targets.txt"
+        echo "  sudo systemctl start $MONITOR"
         return
     fi
-    systemctl disable --now --quiet "$UNIT" || true
-    rm -f "$UNIT_FILE"
+    # Type=simple: this returns at once, so look again after the first seconds.
+    systemctl restart "$MONITOR"
+    sleep 5
+    if ! systemctl is-active --quiet "$MONITOR"; then
+        journalctl -u "$MONITOR" -n 20 --no-pager >&2 || true
+        die "the monitor did not keep running; the log above says why"
+    fi
+    note "monitor running as $user: a new audit started; hosts in $APP_DIR/data/targets.txt"
+    echo "Status: systemctl status $MONITOR    Log: journalctl -u $MONITOR -f"
+}
+
+remove_unit() {
+    local unit=$1 file=$2
+    [[ -f $file ]] || return 0
+    systemctl disable --now --quiet "$unit" || true
+    rm -f "$file"
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    note "removed $unit"
+}
+
+uninstall_service() {
+    if [[ ! -f $UNIT_FILE && ! -f $MONITOR_FILE ]]; then
+        note "netaudit is not installed"
+        return
+    fi
+    remove_unit "$MONITOR" "$MONITOR_FILE"
+    remove_unit "$UNIT" "$UNIT_FILE"
     systemctl daemon-reload
-    systemctl reset-failed "$UNIT" 2>/dev/null || true
-    note "removed the service; the database is still in $APP_DIR/data"
+    note "the database and the audits are still in $APP_DIR/data"
 }
 
 port=""
 uninstall=0
+monitor=0
 while (($#)); do
     case $1 in
         -p | --port)
@@ -109,6 +179,7 @@ while (($#)); do
             ;;
         --port=*) port=${1#*=}; shift ;;
         --uninstall) uninstall=1; shift ;;
+        --monitor) monitor=1; shift ;;
         -h | --h | --help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -121,4 +192,7 @@ if ((uninstall)); then
     uninstall_service
 else
     install_service
+    if ((monitor)) || [[ -f $MONITOR_FILE ]]; then
+        install_monitor "$(stat -c %U -- "$APP_DIR")"
+    fi
 fi

@@ -1,0 +1,57 @@
+# netaudit's monitor (fping + mtr) as a service: "netaudit run" from boot,
+# writing into data/, where the viewer (netaudit.service) reads it.
+#
+# deploy/install.sh --monitor installs this file with your user and the
+# checkout's folder filled in. Hosts: data/targets.txt and data/mtr_targets.txt.
+# Every start of the service is a new audit.
+
+[Unit]
+Description=netaudit: network monitoring with fping and mtr
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Environment=NW_HOME=/home/pi/netaudit/data
+Environment=NW_INHIBITED=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/pi/netaudit/netaudit.py run
+Restart=always
+RestartSec=30
+TimeoutStopSec=30
+
+# fping and mtr need raw ICMP sockets: this is the one capability the service
+# keeps. It listens on no port and serves nothing; the web page is the
+# separate netaudit.service, which has no capability at all.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+
+UMask=0077
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/pi/netaudit/data
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# AF_NETLINK: "ip route", which records the default route in meta.txt.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+# Not ~@privileged as in netaudit.service: mtr-packet calls setuid() to drop
+# privileges. A call outside the list fails with EPERM instead of killing.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

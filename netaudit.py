@@ -498,7 +498,7 @@ def default_route():
 def cmd_run(args):
     for c in ("fping", "mtr"):
         if not shutil.which(c):
-            die(f"missing: {c} (sudo dnf install {c})")
+            die(f"missing: {c} (Raspberry Pi OS/Debian: sudo apt install fping mtr-tiny; Fedora: sudo dnf install {c})")
     targets = Path(args.targets)
     mtr_targets = Path(args.mtr_targets)
     if not targets.is_file() or not hosts_of(targets):
