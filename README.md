@@ -16,6 +16,8 @@ cp mtr_targets.example.txt mtr_targets.txt  # optional
 ./netaudit.py report availability -a latest
 ./netaudit.py import <fping.csv | netwatch folder>
 ./netaudit.py migrate             # convert an older database to UTC and the current schema
+./netaudit.py snapshot /tmp/DataAudit.db   # consistent copy, safe while run is writing
+./server.py --open                # read-only web page of the audits and reports
 ./netaudit.py -h                  # also --h, --help; every command has its own -h
 ```
 
@@ -27,6 +29,9 @@ unless `--home DIR` or `NW_HOME` says otherwise:
 ```
 netaudit/
   netaudit.py
+  server.py                          read-only web viewer (see "Web viewer")
+  web/                               its page, in the SPRAWL design system
+  deploy/                            systemd unit and installer for the Pi hub
   sql/*.sql                          reports (always next to the script)
   targets.txt, mtr_targets.txt       your hosts (git-ignored)
   DataAudit.db                       database (git-ignored)
@@ -97,8 +102,64 @@ percentiles describe **minute averages**, not single pings, and `sd_ms` is
 not RFC 3550 jitter. `loss_pct` from fping is rounded to whole percent;
 the packet-weighted figures use `sent`/`recv` and are exact.
 
+## Web viewer
+
+`server.py` serves a read-only page of the audits and reports, in the SPRAWL
+design system shared with the Pi hub and portmap. Standard library only.
+
+```sh
+./server.py --open                         # the database in this folder, http://localhost:8766/
+./server.py --db ~/netaudit/Audit/DataAudit.db
+```
+
+The page lists the audits, runs any report in `sql/` with the same parameters
+as `report` (audit, host, since/until, `spike_ms`, `min_share`), switches
+between Brazil time and UTC, and downloads the result as CSV. The address
+keeps the report and its parameters (`#name=outages&audit=latest`), so a view
+can be bookmarked. Loss columns carry a signal and a glyph: `◆` partial loss
+or an outage count, `✕` total loss.
+
+What it will not do, by design: write to the database (each request opens a
+read-only connection), run SQL sent by the page (only the files in `sql/`, with
+bound parameters), or run longer than 15 s or return more than 5000 rows per
+report. There is no login; keep it on the LAN.
+
+### On the Pi hub
+
+The Pi publishes it at `http://<pi>/netaudit/` through the hub's nginx; the
+`location` block and the hub card live in the portmap repository
+(`deploy/nginx/hub.conf`, `hub/projects.json`). The service listens on
+127.0.0.1:8766 only and runs in the same systemd sandbox as portmap.
+
+Monitoring stays where it runs now: the Pi shows a copy of the database. Once:
+
+```sh
+cd ~ && git clone https://github.com/ur-bee-loved/netaudit.git
+sudo ~/netaudit/deploy/install.sh          # creates data/, installs and starts the service
+```
+
+Then, on the machine that runs `netaudit run`, whenever you want the Pi up to date:
+
+```sh
+netaudit snapshot /tmp/DataAudit.db
+rsync -t /tmp/DataAudit.db <user>@<pi>:netaudit/data/DataAudit.db
+```
+
+`snapshot` uses SQLite's backup API, so the copy is consistent even while
+`run` is writing; copying the live file with `cp` or `scp` can catch it half
+written. `rsync` writes to a temporary file and renames it, so the viewer never
+reads a half-copied file either. No restart is needed: every request opens the
+file again.
+
+Why the Pi does not run `fping` itself (yet): `fping` and `mtr` need raw ICMP
+sockets, and the sandbox drops every capability (`CapabilityBoundingSet=`,
+`NoNewPrivileges=yes`), which is what keeps a page without login harmless.
+Running the monitor on the Pi would be a second, separate service with
+`AmbientCapabilities=CAP_NET_RAW` and no web server in it.
+
 ## Tests
 
 ```sh
-python3 -m pytest netaudit/tests
+python3 -m pytest tests
+node --test web/tests/*.test.mjs
 ```
