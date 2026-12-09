@@ -4,6 +4,7 @@
 /audits/
 /targets.txt
 /mtr_targets.txt
+/ports.txt
 
 __pycache__/
 *.pyc

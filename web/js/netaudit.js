@@ -21,7 +21,16 @@ const ui = {
   busyHosts: false,
 };
 
-const LISTS = ['fping', 'mtr'];
+const LISTS = ['fping', 'mtr', 'ports'];
+
+// Board states: the CSS state each one wears, and its word for a ping host.
+// A port's word is how its check ended (refused, timeout...).
+const STATUS = {
+  ok: { css: 'ok', word: 'UP' },
+  warn: { css: 'warn', word: 'LOSS' },
+  down: { css: 'error', word: 'DOWN' },
+  none: { css: 'idle', word: 'NO DATA' },
+};
 
 // Monitor states and how each one is shown; "stopping" and the second
 // "starting" are what the page shows between a click and the supervisor's answer.
@@ -93,7 +102,10 @@ function readout(label, value) {
 export function signalOf(column, value) {
   if (value == null || value === '') return null;
   if (column.name === 'still_down_at_end') return value ? 'down' : null;
+  if (column.name === 'result') return value === 'up' ? null : value === 'error' ? 'warn' : 'down';
   if (column.kind !== 'number') return null;
+  if (column.name === 'up_pct') return value <= 0 ? 'down' : value < 100 ? 'warn' : null;
+  if (['errors', 'refused', 'timeouts', 'unreachable'].includes(column.name)) return value > 0 ? 'warn' : null;
   if (column.name.endsWith('loss_pct')) return value >= 100 ? 'down' : value > 0 ? 'warn' : null;
   if (column.name === 'down_minutes' || column.name === 'outages') return value > 0 ? 'warn' : null;
   return null;
@@ -134,6 +146,7 @@ async function loadStatus() {
   $('readouts').replaceChildren(
     readout('Audits', pad(status.audits)),
     readout('Hosts', pad(status.hosts)),
+    ...(status.ports ? [readout('Ports', pad(status.ports))] : []),
     readout('Last sample', status.last_sample || '--'));
   return true;
 }
@@ -152,7 +165,8 @@ function renderAudits() {
   const columns = [
     { name: 'id', kind: 'number' }, { name: 'created', kind: 'time' }, { name: 'first', kind: 'time' },
     { name: 'last', kind: 'time' }, { name: 'rows', kind: 'number' }, { name: 'hosts', kind: 'number' },
-    { name: 'mtr rows', kind: 'number' }, { name: 'folder', kind: 'text' }, { name: 'source', kind: 'text' },
+    { name: 'mtr rows', kind: 'number' }, { name: 'port rows', kind: 'number' }, { name: 'folder', kind: 'text' },
+    { name: 'source', kind: 'text' },
   ];
   const rows = ui.audits.map((a) => {
     const selected = current === String(a.id) || (current === 'latest' && a.id === latest);
@@ -165,7 +179,7 @@ function renderAudits() {
     const live = ui.monitor?.state === 'recording' && ui.monitor.audit === a.id;
     return el('tr', { 'aria-current': selected ? 'true' : null },
       el('td', { class: 'num' }, pick, live ? el('span', { class: 'rec', title: 'recording now' }, 'REC') : null),
-      ...[a.created, a.first, a.last, a.rows, a.hosts, a.mtr_rows, a.folder, a.source].map((v, i) => cell(columns[i + 1], v)));
+      ...[a.created, a.first, a.last, a.rows, a.hosts, a.mtr_rows, a.port_rows, a.folder, a.source].map((v, i) => cell(columns[i + 1], v)));
   });
   box.replaceChildren(el('table', { class: 'data' },
     el('thead', {}, el('tr', {}, ...columns.map((c) => el('th', { scope: 'col', class: c.kind === 'number' ? 'num' : null }, c.name)))),
@@ -275,6 +289,7 @@ async function runReport() {
     if (data.truncated) meta.push(el('span', { class: 'warn' }, `first ${data.max_rows} rows only; narrow it down`));
     $('result-meta').replaceChildren(...meta);
     $('result').replaceChildren(data.rows.length ? table(data.columns, data.rows) : empty('No rows for these parameters.'));
+    renderChart(data);
     setState(state, data.rows.length ? 'ok' : 'empty', data.rows.length ? 'DONE' : 'NO ROWS');
     $('csv').disabled = !data.rows.length;
     fault('');
@@ -283,6 +298,7 @@ async function runReport() {
     ui.last = null;
     $('result-meta').replaceChildren();
     $('result').replaceChildren();
+    renderChart(null);
     setState(state, 'error', 'FAILED');
     fault(err.message);
   } finally {
@@ -323,7 +339,8 @@ function renderMonitor(m) {
   const shown = monitorShown(m);
   setState($('monitor-state'), MONITOR[shown].state, MONITOR[shown].word);
   const lines = {
-    recording: () => ['Audit ', el('strong', {}, `#${m.audit}`), ` recording since ${m.since} // ${m.hosts} hosts`],
+    recording: () => ['Audit ', el('strong', {}, `#${m.audit}`), ` recording since ${m.since} // ${m.hosts} hosts`
+      + (m.ports ? `, ${m.ports} port checks` : '')],
     starting: () => [m.audit ? `Opening audit #${m.audit}...` : 'Opening a new audit...'],
     stopping: () => [`Ending audit #${m.audit}; it keeps everything recorded so far...`],
     stopped: () => [`No audit running. Start opens a new audit with the ${m.hosts ?? 0} hosts in targets.txt.`],
@@ -342,6 +359,7 @@ async function refreshData() {
     if (await loadStatus()) {
       await loadAudits();
       loadHosts();
+      loadBoard();
       fault('');
     }
   } catch {
@@ -380,6 +398,341 @@ async function askMonitor(action) {
   }
 }
 
+// ---------------------------------------------------------------- tooltip
+
+function showTip(anchor, x, rows) {
+  const tip = $('tip');
+  tip.replaceChildren(...rows);
+  tip.hidden = false;
+  const box = anchor.getBoundingClientRect();
+  const left = Math.min(Math.max(x - tip.offsetWidth / 2, 8), window.innerWidth - tip.offsetWidth - 8);
+  const above = box.top - tip.offsetHeight - 10;
+  tip.style.left = `${left}px`;
+  tip.style.top = `${above > 8 ? above : box.bottom + 10}px`;
+}
+
+function hideTip() {
+  $('tip').hidden = true;
+}
+
+const fmtMs = (v) => (v == null ? '—' : `${v < 10 ? v.toFixed(2) : v.toFixed(1)} ms`);
+
+function tipRows(value, state, word, time, note) {
+  return [
+    el('strong', { class: 'tip__value' }, value),
+    el('span', { class: 'state', 'data-state': STATUS[state].css }, word),
+    el('span', { class: 'tip__time' }, time),
+    note ? el('span', { class: 'tip__note' }, note) : null,
+  ];
+}
+
+// Pointer or arrow keys pick one of n marks laid out left to right in node;
+// show(i) draws the pick and returns what the tooltip says.
+function scrubber(node, n, show) {
+  let current = -1;
+  const pick = (i, x) => {
+    current = Math.max(0, Math.min(n - 1, i));
+    const rows = show(current);
+    if (!rows) return hideTip();
+    const box = node.getBoundingClientRect();
+    return showTip(node, x ?? box.left + ((current + 0.5) / n) * box.width, rows);
+  };
+  const off = () => {
+    current = -1;
+    show(-1);
+    hideTip();
+  };
+  node.addEventListener('pointermove', (event) => {
+    const box = node.getBoundingClientRect();
+    pick(Math.floor(((event.clientX - box.left) / box.width) * n), event.clientX);
+  });
+  node.addEventListener('pointerleave', off);
+  node.addEventListener('blur', off);
+  node.addEventListener('keydown', (event) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1, Home: -n, End: n }[event.key];
+    if (event.key === 'Escape') return off();
+    if (step == null) return;
+    event.preventDefault();
+    pick(current < 0 ? n - 1 : current + step);
+  });
+}
+
+// ---------------------------------------------------------------- board
+
+export function wordOf(target, state) {
+  if (target.probe === 'ping' || state === 'ok' || state === 'none') return STATUS[state].word;
+  return (target.note || '').split(':')[0].toUpperCase() || STATUS[state].word;
+}
+
+export function stripSummary(cells) {
+  const count = (s) => cells.filter((c) => c && c[0] === s).length;
+  const none = cells.filter((c) => !c).length;
+  return `${count('ok')} up, ${count('warn')} with loss or errors, ${count('down')} down, ${none} without data`;
+}
+
+// Points of a sparkline over n slots of width w and height h; null values break the line.
+export function sparkPath(values, w, h, pad = 3) {
+  const seen = values.filter((v) => v != null);
+  if (!seen.length) return '';
+  const lo = Math.min(...seen);
+  const hi = Math.max(...seen);
+  const y = (v) => (hi === lo ? h / 2 : pad + (1 - (v - lo) / (hi - lo)) * (h - 2 * pad));
+  let d = '';
+  let pen = false;
+  values.forEach((v, i) => {
+    if (v == null) {
+      pen = false;
+      return;
+    }
+    d += `${pen ? 'L' : 'M'}${(((i + 0.5) / values.length) * w).toFixed(1)} ${y(v).toFixed(1)}`;
+    pen = true;
+  });
+  return d;
+}
+
+const SVG = 'http://www.w3.org/2000/svg';
+
+function svg(tag, attrs = {}) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
+}
+
+function drawSpark(holder) {
+  const values = holder.cells.map((c) => (c ? c[1] : null));
+  const w = holder.clientWidth;
+  const h = 28;
+  if (!w) return;
+  const box = svg('svg', { width: w, height: h, viewBox: `0 0 ${w} ${h}`, 'aria-hidden': 'true', focusable: 'false' });
+  const d = sparkPath(values, w, h);
+  if (d) {
+    box.append(svg('path', { d, class: 'spark__line' }));
+    const last = d.match(/[ML]([\d.]+) ([\d.]+)$/);
+    if (last) box.append(svg('circle', { cx: last[1], cy: last[2], r: 3, class: 'spark__dot' }));
+  }
+  holder.replaceChildren(box);
+}
+
+function tile(target, board) {
+  const state = target.state in STATUS ? target.state : 'none';
+  const cells = target.cells.map((c) => (c && c[0] in STATUS ? c : null));
+  const marks = cells.map((c) => el('span', { class: 'cell', 'data-s': c ? c[0] : 'none' }));
+  const strip = el('div', {
+    class: 'strip', tabindex: '0', role: 'img',
+    'aria-label': `${target.label || target.id}, last ${board.minutes} minutes: ${stripSummary(cells)}`,
+  }, ...marks);
+  scrubber(strip, cells.length, (i) => {
+    marks.forEach((m, j) => m.classList.toggle('is-hot', j === i));
+    if (i < 0) return null;
+    const c = cells[i];
+    if (!c) return tipRows('—', 'none', 'NO DATA', `${board.minutes - i} min ago`, '');
+    return tipRows(fmtMs(c[1]), c[0], wordOf({ ...target, note: c[3] }, c[0]), c[2], c[3]);
+  });
+  const spark = el('div', { class: 'spark' });
+  spark.cells = cells;
+  return el('article', { class: 'tile', 'data-state': STATUS[state].css },
+    el('div', { class: 'tile__head' },
+      el('span', { class: 'state', 'data-state': STATUS[state].css }, wordOf(target, state)),
+      el('span', { class: 'tile__value' }, fmtMs(target.value))),
+    el('h4', { class: 'tile__name' }, target.label || target.id),
+    el('p', { class: 'tile__id' }, target.label ? `${target.id} // ${target.probe}` : target.probe),
+    spark, strip,
+    el('div', { class: 'tile__axis', 'aria-hidden': 'true' },
+      el('span', {}, `-${board.minutes} min`), el('span', {}, board.live ? 'now' : 'end')),
+    el('p', { class: 'tile__foot' },
+      el('span', {}, target.up_pct == null ? 'no data' : `${target.up_pct}% of minutes up`),
+      target.note ? el('span', {}, target.note) : null));
+}
+
+function renderBoard(board) {
+  const any = board.ping.length + board.ports.length > 0;
+  $('board-panel').hidden = !any;
+  if (!any) return;
+  $('board-meta').textContent = `audit #${board.audit} // ${board.live ? 'live' : `ended ${board.end}`} // times in ${board.tz_label}`;
+  for (const key of ['ping', 'ports']) {
+    $(`board-${key}`).replaceChildren(...board[key].map((t) => tile(t, board)));
+    $(`board-${key}`).hidden = !board[key].length;
+    $(`board-${key}-title`).hidden = !board[key].length;
+  }
+  document.querySelectorAll('#board-panel .spark').forEach(drawSpark);
+}
+
+async function loadBoard() {
+  const panel = $('board-panel');
+  panel.setAttribute('aria-busy', 'true');
+  try {
+    renderBoard(await api('board', { tz: ui.tz }));
+  } catch {
+    panel.hidden = true;
+  } finally {
+    panel.removeAttribute('aria-busy');
+  }
+}
+
+// ---------------------------------------------------------------- report chart
+
+// Reports drawn as a chart above their table: the line is one column, the
+// strip under it the state of each row, both on the same time axis.
+const CHARTS = {
+  host_timeline: {
+    y: 'avg_ms', title: 'Ping average per report, ms; loss under it',
+    state: (r) => ping(r.loss_pct), note: (r) => (r.loss_pct == null ? '' : `${r.loss_pct}% loss`),
+  },
+  port_timeline: {
+    y: 'connect_ms', title: 'TCP connect time of the checks that came up, ms; result under it',
+    value: (r) => (r.result === 'up' ? r.connect_ms : null),
+    state: (r) => ({ up: 'ok', error: 'warn' }[r.result] ?? 'down'),
+    note: (r) => (r.detail ? `${r.result}: ${r.detail}` : r.result),
+  },
+};
+
+function ping(loss) {
+  if (loss == null) return 'none';
+  return loss === 0 ? 'ok' : loss >= 100 ? 'down' : 'warn';
+}
+
+// Shown times ("dd/mm/yyyy HH:MM:SS" or "YYYY-MM-DDTHH:MM:SSZ") as numbers for the x axis.
+export function timeValue(text) {
+  const br = /^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}):(\d{2}):(\d{2})$/.exec(text || '');
+  if (br) return Date.UTC(+br[3], +br[2] - 1, +br[1], +br[4], +br[5], +br[6]);
+  const t = Date.parse(text);
+  return Number.isNaN(t) ? null : t;
+}
+
+export function niceTicks(max, count = 4) {
+  if (!(max > 0)) return [0];
+  const raw = max / count;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+  const ticks = [];
+  for (let v = 0; v <= max + step * 0.001; v += step) ticks.push(+v.toFixed(6));
+  if (ticks[ticks.length - 1] < max) ticks.push(+(ticks[ticks.length - 1] + step).toFixed(6));
+  return ticks;
+}
+
+function renderChart(data) {
+  const fig = $('result-chart');
+  const spec = data && CHARTS[data.report];
+  const timeCol = data?.columns.findIndex((c) => c.kind === 'time') ?? -1;
+  if (!spec || !data.rows.length || timeCol < 0) {
+    fig.hidden = true;
+    fig.replaceChildren();
+    return;
+  }
+  const names = data.columns.map((c) => c.name);
+  const rows = data.rows.map((r) => Object.fromEntries(names.map((n, i) => [n, r[i]])))
+    .map((r) => ({ ...r, t: timeValue(r[names[timeCol]]), v: spec.value ? spec.value(r) : r[spec.y] }))
+    .filter((r) => r.t != null);
+  fig.hidden = false;
+  fig.replaceChildren(el('figcaption', { class: 'chart__title' }, spec.title),
+    el('div', { class: 'chart__plot' }));
+  fig.rows = rows;
+  fig.spec = spec;
+  fig.timeName = names[timeCol];
+  drawChart(fig);
+}
+
+function drawChart(fig) {
+  const { rows, spec } = fig;
+  const holder = fig.querySelector('.chart__plot');
+  const w = holder.clientWidth;
+  if (!w || !rows?.length) return;
+  const m = { l: 52, r: 12, t: 8 };
+  const plotH = 160;
+  const stripH = 20;
+  const h = m.t + plotH + 10 + stripH + 24;
+  const t0 = rows[0].t;
+  const t1 = rows[rows.length - 1].t;
+  const span = Math.max(t1 - t0, 1);
+  const pw = w - m.l - m.r;
+  const x = (t) => m.l + ((t - t0) / span) * pw;
+  const vals = rows.map((r) => r.v).filter((v) => v != null);
+  const ticks = niceTicks(vals.length ? Math.max(...vals) : 0);
+  const top = ticks[ticks.length - 1] || 1;
+  const y = (v) => m.t + plotH - (v / top) * plotH;
+  const gaps = rows.slice(1).map((r, i) => r.t - rows[i].t).sort((a, b) => a - b);
+  const step = gaps.length ? gaps[Math.floor(gaps.length / 2)] : span;
+
+  const box = svg('svg', { width: w, height: h, viewBox: `0 0 ${w} ${h}`, class: 'chart__svg', tabindex: '0', role: 'img',
+    'aria-label': `${spec.title}: ${rows.length} rows from ${rows[0][fig.timeName]} to ${rows[rows.length - 1][fig.timeName]}; the table below has every value` });
+  for (const v of ticks) {
+    box.append(svg('line', { x1: m.l, x2: w - m.r, y1: y(v), y2: y(v), class: 'chart__grid' }));
+    const label = svg('text', { x: m.l - 8, y: y(v) + 4, class: 'chart__tick', 'text-anchor': 'end' });
+    label.textContent = String(v);
+    box.append(label);
+  }
+  let d = '';
+  rows.forEach((r, i) => {
+    if (r.v == null) return;
+    const jump = i === 0 || rows[i - 1].v == null || r.t - rows[i - 1].t > step * 3;
+    d += `${jump ? 'M' : 'L'}${x(r.t).toFixed(1)} ${y(r.v).toFixed(1)}`;
+  });
+  box.append(svg('path', { d, class: 'chart__line' }));
+  const cw = Math.max(pw / rows.length, 1);
+  const gap = cw >= 6 ? 2 : 0;
+  const base = m.t + plotH + 10 + stripH;
+  const heights = { ok: 6, warn: 12, down: 20, none: 2 };
+  rows.forEach((r) => {
+    const s = spec.state(r);
+    box.append(svg('rect', { x: Math.min(x(r.t) - cw / 2, w - m.r - cw) + gap / 2, y: base - heights[s], width: Math.max(cw - gap, 1),
+      height: heights[s], class: `chart__cell chart__cell--${s}` }));
+  });
+  for (const [t, anchor] of [[t0, 'start'], [t0 + span / 2, 'middle'], [t1, 'end']]) {
+    const near = rows.reduce((a, r) => (Math.abs(r.t - t) < Math.abs(a.t - t) ? r : a));
+    const label = svg('text', { x: x(t), y: h - 4, class: 'chart__tick', 'text-anchor': anchor });
+    label.textContent = near[fig.timeName];
+    box.append(label);
+  }
+  const cross = svg('line', { y1: m.t, y2: base, class: 'chart__cross', visibility: 'hidden' });
+  const dot = svg('circle', { r: 4, class: 'chart__dot', visibility: 'hidden' });
+  box.append(cross, dot);
+  holder.replaceChildren(box);
+
+  const nearest = (px) => {
+    const t = t0 + ((px - m.l) / pw) * span;
+    let best = 0;
+    rows.forEach((r, i) => {
+      if (Math.abs(r.t - t) < Math.abs(rows[best].t - t)) best = i;
+    });
+    return best;
+  };
+  let current = -1;
+  const show = (i, clientX) => {
+    current = i;
+    if (i < 0) {
+      cross.setAttribute('visibility', 'hidden');
+      dot.setAttribute('visibility', 'hidden');
+      return hideTip();
+    }
+    const r = rows[i];
+    const cx = x(r.t);
+    cross.setAttribute('x1', cx);
+    cross.setAttribute('x2', cx);
+    cross.setAttribute('visibility', 'visible');
+    if (r.v != null) {
+      dot.setAttribute('cx', cx);
+      dot.setAttribute('cy', y(r.v));
+      dot.setAttribute('visibility', 'visible');
+    } else dot.setAttribute('visibility', 'hidden');
+    const s = spec.state(r);
+    const rect = box.getBoundingClientRect();
+    return showTip(box, clientX ?? rect.left + cx, tipRows(fmtMs(r.v), s, r.result ? r.result.toUpperCase() : STATUS[s].word, r[fig.timeName], spec.note(r)));
+  };
+  box.addEventListener('pointermove', (event) => {
+    const rect = box.getBoundingClientRect();
+    show(nearest(event.clientX - rect.left), event.clientX);
+  });
+  box.addEventListener('pointerleave', () => show(-1));
+  box.addEventListener('blur', () => show(-1));
+  box.addEventListener('keydown', (event) => {
+    const move = { ArrowLeft: -1, ArrowRight: 1, Home: -rows.length, End: rows.length }[event.key];
+    if (event.key === 'Escape') return show(-1);
+    if (move == null) return;
+    event.preventDefault();
+    show(Math.max(0, Math.min(rows.length - 1, current < 0 ? rows.length - 1 : current + move)));
+  });
+}
+
 // ---------------------------------------------------------------- hosts
 
 // The same rule as netaudit's hosts_in: the first word of every line that is
@@ -398,7 +751,8 @@ function renderHostsState(problem) {
   const changed = hostsChanged();
   for (const key of LISTS) {
     const n = hostsIn($(`h-${key}`).value).length;
-    $(`h-${key}-count`).textContent = `// ${n} ${n === 1 ? 'host' : 'hosts'}`;
+    const noun = key === 'ports' ? 'check' : 'host';
+    $(`h-${key}-count`).textContent = `// ${n} ${noun}${n === 1 ? '' : 's'}`;
   }
   if (problem) setState($('hosts-state'), 'error', 'NOT SAVED');
   else if (changed) setState($('hosts-state'), 'empty', 'UNSAVED');
@@ -532,6 +886,18 @@ async function main() {
     if (ui.hosts && hostsChanged()) event.preventDefault();
   });
   loadHostLists();
+  loadBoard();
+  setInterval(() => {
+    if (!document.hidden) loadBoard();
+  }, 60000);
+  let resizeTimer = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      document.querySelectorAll('#board-panel .spark').forEach(drawSpark);
+      if (!$('result-chart').hidden) drawChart($('result-chart'));
+    }, 150);
+  });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) pollMonitor();
   });

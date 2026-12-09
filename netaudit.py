@@ -6,6 +6,7 @@ either in UTC or in Brazil's format (dd/mm/aaaa HH:MM:SS, America/Sao_Paulo).
 """
 
 import argparse
+import concurrent.futures
 import csv
 import datetime as dt
 import ipaddress
@@ -17,6 +18,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import threading
@@ -29,12 +31,12 @@ try:
 except ImportError:
     ZoneInfo = None
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 PROG = "netaudit"
 TOOL_DIR = Path(__file__).resolve().parent
 SQL_DIR = TOOL_DIR / "sql"
 UTC = dt.timezone.utc
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 UTC_FMT = "%Y-%m-%dT%H:%M:%SZ"
 BR_FMT = "%d/%m/%Y %H:%M:%S"
 
@@ -113,13 +115,19 @@ def bound(value, tz, end=False):
     return d.strftime(UTC_FMT)
 
 
-def hosts_in(text):
-    hosts = []
+def entries_in(text):
+    """(first word, rest of the line) for every line that is not blank or a comment."""
+    entries = []
     for line in text.splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
-            hosts.append(line.split()[0])
-    return hosts
+            first, *rest = line.split(None, 1)
+            entries.append((first, rest[0].strip() if rest else ""))
+    return entries
+
+
+def hosts_in(text):
+    return [first for first, _ in entries_in(text)]
 
 
 def hosts_of(path):
@@ -144,8 +152,9 @@ def host_ok(host):
             and re.fullmatch(r"[\d.]+", host) is None)
 
 
-def check_hosts(text, required=False):
-    """What is wrong with the text of a hosts file, as (line, message) pairs; line 0 is the whole file."""
+def check_hosts(text, required=False, ports=False):
+    """What is wrong with the text of a hosts file, as (line, message) pairs; line 0 is the whole file.
+    With ports, each line starts with host:port or host:port/probe instead of a host."""
     if len(text) > MAX_HOSTS_TEXT:
         return [(0, f"longer than {MAX_HOSTS_TEXT} characters")]
     problems, seen = [], {}
@@ -157,9 +166,16 @@ def check_hosts(text, required=False):
         if not line or line.startswith("#"):
             continue
         host = line.split()[0]
-        if not host_ok(host):
+        if ports:
+            try:
+                host = port_target(*parse_port_target(host))
+            except ValueError as e:
+                problems.append((n, str(e)))
+                continue
+        elif not host_ok(host):
             problems.append((n, f"{host[:64]!r} is not an IP address or host name"))
-        elif host.lower() in seen:
+            continue
+        if host.lower() in seen:
             problems.append((n, f"{host} is already on line {seen[host.lower()]}"))
         else:
             seen[host.lower()] = n
@@ -168,6 +184,139 @@ def check_hosts(text, required=False):
     if required and not seen and not problems:
         problems.append((0, "needs at least one host"))
     return problems
+
+
+# ---------------------------------------------------------------- port checks
+#
+# ports.txt: one check per line, "host:port" or "host:port/probe", then an
+# optional label. A probe says how far the check goes after the TCP connection:
+#   tcp    the connection only
+#   ssh    reads the server's banner ("SSH-2.0-..."); never logs in
+#   tls    a TLS handshake, certificate not verified (LAN devices are self-signed)
+#   http   "GET /" and the status line; 5xx counts as an error
+#   https  tls, then http
+# Without a probe the port picks one (22 ssh, 80/8080 http, 443/8443 https,
+# 8883 tls), else tcp. Each check ends as one of PORT_RESULTS.
+
+PORT_PROBES = ("tcp", "ssh", "tls", "http", "https")
+PORT_DEFAULT_PROBE = {22: "ssh", 80: "http", 8080: "http", 443: "https", 8443: "https", 8883: "tls"}
+PORT_RESULTS = ("up", "error", "refused", "timeout", "unreachable")
+PORT_TARGET = re.compile(r"(?:\[(?P<v6>[^\]]+)\]|(?P<name>[^:/\[\]]+)):(?P<port>\d{1,5})(?:/(?P<probe>[a-z]+))?")
+
+
+def parse_port_target(token):
+    """(host, port, probe) from "host:port[/probe]", "[v6]:port[/probe]"; ValueError says what is wrong."""
+    m = PORT_TARGET.fullmatch(token)
+    if not m:
+        raise ValueError(f"{token[:64]!r} is not host:port or host:port/probe")
+    host = m["v6"] or m["name"]
+    if m["v6"]:
+        try:
+            ok = ipaddress.ip_address(host).version == 6
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError(f"[{host[:64]}] is not an IPv6 address")
+    elif not host_ok(host):
+        raise ValueError(f"{host[:64]!r} is not an IP address or host name")
+    port = int(m["port"])
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port {port} is not between 1 and 65535")
+    probe = m["probe"] or PORT_DEFAULT_PROBE.get(port, "tcp")
+    if probe not in PORT_PROBES:
+        raise ValueError(f"probe {probe!r} is not one of {', '.join(PORT_PROBES)}")
+    return host, port, probe
+
+
+def port_target(host, port, probe):
+    return f"{f'[{host}]' if ':' in host else host}:{port}/{probe}"
+
+
+def ports_in(text):
+    """[(target, host, port, probe, label)], target written in full ("pi.lan:22/ssh")."""
+    out = []
+    for token, label in entries_in(text):
+        host, port, probe = parse_port_target(token)
+        out.append((port_target(host, port, probe), host, port, probe, label))
+    return out
+
+
+def _read_line(sock, limit=512):
+    data = b""
+    while b"\n" not in data and len(data) < limit:
+        chunk = sock.recv(limit - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data.split(b"\n", 1)[0].decode("latin-1").strip()
+
+
+def _tls(sock, host):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ipaddress.ip_address(host)
+        name = None
+    except ValueError:
+        name = host
+    return ctx.wrap_socket(sock, server_hostname=name)
+
+
+def _http(sock, host, port, default_port):
+    authority = f"[{host}]" if ":" in host else host
+    if port != default_port:
+        authority += f":{port}"
+    sock.sendall(f"GET / HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {PROG}/{VERSION}\r\n"
+                 "Connection: close\r\n\r\n".encode("ascii"))
+    line = _read_line(sock)
+    m = re.match(r"HTTP/\d(?:\.\d)? (\d{3})", line)
+    if not m:
+        raise ValueError(f"not an HTTP answer: {line[:40]!r}")
+    if int(m[1]) >= 500:
+        raise ValueError(f"HTTP {m[1]}")
+    return f"HTTP {m[1]}"
+
+
+def check_port(host, port, probe, timeout=5.0):
+    """One check: (result, connect_ms, check_ms, detail). connect_ms is the TCP handshake,
+    check_ms the whole check with the probe; refused still has a connect_ms (the host answered)."""
+    t0 = time.perf_counter()
+    ms = lambda: round((time.perf_counter() - t0) * 1000, 2)
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except TimeoutError:
+        return "timeout", None, None, f"no answer in {timeout:g} s"
+    except ConnectionRefusedError:
+        return "refused", ms(), None, "connection refused"
+    except socket.gaierror as e:
+        return "unreachable", None, None, f"name not resolved: {e.strerror}"
+    except OSError as e:
+        return "unreachable", None, None, e.strerror or str(e)
+    connect_ms = ms()
+    try:
+        with sock:
+            if probe == "ssh":
+                banner = _read_line(sock, 255)
+                if not banner.startswith("SSH-"):
+                    raise ValueError(f"not an SSH banner: {banner[:40]!r}")
+                detail = banner[:80]
+            elif probe in ("tls", "https"):
+                with _tls(sock, host) as tls:
+                    detail = tls.version() or "TLS"
+                    if probe == "https":
+                        detail += f", {_http(tls, host, port, 443)}"
+            elif probe == "http":
+                detail = _http(sock, host, port, 80)
+            else:
+                detail = ""
+    except TimeoutError:
+        return "error", connect_ms, ms(), f"connected, then no answer in {timeout:g} s"
+    except ssl.SSLError as e:
+        return "error", connect_ms, ms(), f"TLS: {e.reason or e}"
+    except (OSError, ValueError) as e:
+        return "error", connect_ms, ms(), str(getattr(e, "strerror", None) or e)[:120]
+    return "up", connect_ms, ms(), detail
 
 
 # ---------------------------------------------------------------- database
@@ -237,6 +386,27 @@ def create_schema(conn):
             CREATE INDEX IF NOT EXISTS idx_mtraudit_target_time
                 ON MtrAudit(target, dateTime);
 
+            CREATE TABLE IF NOT EXISTS PortAudit (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                auditId    INTEGER NOT NULL,
+                dateTime   TEXT    NOT NULL,
+                target     TEXT    NOT NULL,
+                host       TEXT    NOT NULL,
+                port       INTEGER NOT NULL,
+                probe      TEXT    NOT NULL,
+                result     TEXT    NOT NULL,
+                connect_ms REAL,
+                check_ms   REAL,
+                detail     TEXT,
+                FOREIGN KEY (auditId) REFERENCES Audits(auditId) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_portaudit_audit
+                ON PortAudit(auditId);
+
+            CREATE INDEX IF NOT EXISTS idx_portaudit_target_time
+                ON PortAudit(target, dateTime);
+
             CREATE VIEW IF NOT EXISTS RedeAuditBR AS
                 SELECT id, auditId, dateTime AS dateTimeUTC,
                        strftime('%d/%m/%Y %H:%M:%S', dateTime, '-3 hours') AS dataHoraBR,
@@ -248,6 +418,12 @@ def create_schema(conn):
                        strftime('%d/%m/%Y %H:%M:%S', dateTime, '-3 hours') AS dataHoraBR,
                        target, status, hop, ip, loss_pct, sent, last_ms, avg_ms, best_ms, worst_ms, stdev_ms
                 FROM MtrAudit;
+
+            CREATE VIEW IF NOT EXISTS PortAuditBR AS
+                SELECT id, auditId, dateTime AS dateTimeUTC,
+                       strftime('%d/%m/%Y %H:%M:%S', dateTime, '-3 hours') AS dataHoraBR,
+                       target, host, port, probe, result, connect_ms, check_ms, detail
+                FROM PortAudit;
         ''')
         if "folder" not in {r[1] for r in conn.execute("PRAGMA table_info(Audits)")}:
             conn.execute("ALTER TABLE Audits ADD COLUMN folder TEXT")
@@ -337,6 +513,12 @@ FPING_HEADER_ROW = ["ts", "host", "sent", "recv", "loss_pct", "min_ms", "avg_ms"
 FPING_INSERT = '''INSERT INTO RedeAudit
                (auditId, dateTime, host, sent, recv, loss_pct, min_ms, avg_ms, max_ms)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'''
+
+PORT_HEADER_ROW = ["ts", "target", "host", "port", "probe", "result", "connect_ms", "check_ms", "detail"]
+
+PORT_INSERT = '''INSERT INTO PortAudit
+               (auditId, dateTime, target, host, port, probe, result, connect_ms, check_ms, detail)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'''
 
 MTR_INSERT = '''INSERT INTO MtrAudit
                (auditId, dateTime, target, status, hop, ip, loss_pct, sent, last_ms, avg_ms, best_ms, worst_ms, stdev_ms)
@@ -554,6 +736,11 @@ def cmd_run(args):
     if not targets.is_file() or not hosts_of(targets):
         die(f"no targets in {targets} (copy targets.example.txt to {targets} and edit it)")
     has_mtr = mtr_targets.is_file() and bool(hosts_of(mtr_targets))
+    ports_file = Path(args.ports)
+    try:
+        port_checks = ports_in(ports_file.read_text()) if ports_file.is_file() else []
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        die(f"{ports_file}: {e}")
 
     if not os.environ.get("NW_INHIBITED") and shutil.which("systemd-inhibit"):
         env = dict(os.environ, NW_INHIBITED="1")
@@ -576,6 +763,8 @@ def cmd_run(args):
     shutil.copy(targets, run_dir / "targets.txt")
     if has_mtr:
         shutil.copy(mtr_targets, run_dir / "mtr_targets.txt")
+    if port_checks:
+        shutil.copy(ports_file, run_dir / "ports.txt")
     meta = run_dir / "meta.txt"
     with open(meta, "w") as f:
         f.write(f"start: {start.strftime(UTC_FMT)} ({fmt_dt(start, 'br')} {getattr(BR, 'key', BR)})\n")
@@ -586,6 +775,8 @@ def cmd_run(args):
         f.write(f"mtr: {tool_version('mtr')}\n")
         f.write(f"fping period {args.fping_period} ms, report every {args.fping_report} s; "
                 f"mtr every {args.mtr_every} s, {args.mtr_count} cycles\n")
+        if port_checks:
+            f.write(f"ports: {len(port_checks)} checks every {args.port_every} s, timeout {args.port_timeout:g} s\n")
 
     stop = threading.Event()
     procs = []
@@ -655,6 +846,31 @@ def cmd_run(args):
         if db is not None:
             db.close()
 
+    def port_worker():
+        db = None if audit_id is None else get_db_connection(args.db)
+        workers = min(16, len(port_checks))
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool, \
+                open(run_dir / "ports.csv", "w", newline="") as out:
+            w = csv.writer(out)
+            w.writerow(PORT_HEADER_ROW)
+            out.flush()
+            while not stop.is_set():
+                began = time.monotonic()
+                ts = now_utc().strftime(UTC_FMT)
+                results = pool.map(lambda c: check_port(c[1], c[2], c[3], args.port_timeout), port_checks)
+                rows = [(ts, *c[:4], *r) for c, r in zip(port_checks, results)]
+                w.writerows([["" if v is None else v for v in row] for row in rows])
+                out.flush()
+                if db is not None:
+                    try:
+                        with db:
+                            db.executemany(PORT_INSERT, [(audit_id, *row) for row in rows])
+                    except sqlite3.Error as e:
+                        print(f"ports: db: {e}", file=sys.stderr, flush=True)
+                stop.wait(max(args.port_every - (time.monotonic() - began), 0))
+        if db is not None:
+            db.close()
+
     def on_signal(signum, frame):
         stop.set()
 
@@ -664,6 +880,8 @@ def cmd_run(args):
     threads = [threading.Thread(target=fping_worker, daemon=True)]
     if has_mtr:
         threads.append(threading.Thread(target=mtr_worker, daemon=True))
+    if port_checks:
+        threads.append(threading.Thread(target=port_worker, daemon=True))
     for th in threads:
         th.start()
     print(f"logging to {run_dir}" + (f" (auditId={audit_id})" if audit_id else "") + " (Ctrl-C to stop)")
@@ -882,17 +1100,18 @@ def read_monitor_status(run_dir):
     return {**status, "state": "offline"} if age > STALE_S else status
 
 
-def monitor_problem(targets, mtr_targets=None):
+def monitor_problem(targets, mtr_targets=None, ports=None):
     missing = [c for c in ("fping", "mtr") if not shutil.which(c)]
     if missing:
         return f"missing: {' '.join(missing)} (sudo apt install fping mtr-tiny)"
     if not Path(targets).is_file() or not hosts_of(targets):
         return f"no hosts in {Path(targets).name}"
-    for path in (Path(targets), Path(mtr_targets) if mtr_targets else None):
-        if path is None or not path.is_file():
+    for path, is_ports in ((Path(targets), False), (mtr_targets and Path(mtr_targets), False),
+                           (ports and Path(ports), True)):
+        if not path or not path.is_file():
             continue
         try:
-            bad = check_hosts(path.read_text())
+            bad = check_hosts(path.read_text(), ports=is_ports)
         except (OSError, UnicodeDecodeError) as e:
             return f"cannot read {path.name}: {e}"
         if bad:
@@ -919,7 +1138,7 @@ def cmd_supervise(args):
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     child, since, audit, message, retry_at = None, None, None, "", 0.0
     cmd = [sys.executable, os.path.abspath(__file__), "--home", str(home), "--db", str(args.db),
-           "run", "--targets", args.targets, "--mtr-targets", args.mtr_targets]
+           "run", "--targets", args.targets, "--mtr-targets", args.mtr_targets, "--ports", args.ports]
 
     def end_child():
         child.send_signal(signal.SIGTERM)
@@ -941,7 +1160,7 @@ def cmd_supervise(args):
                 child = None
             message, retry_at = "", 0.0
         elif child is None and time.monotonic() >= retry_at:
-            problem = monitor_problem(args.targets, args.mtr_targets)
+            problem = monitor_problem(args.targets, args.mtr_targets, args.ports)
             if problem:
                 message = problem
             else:
@@ -962,6 +1181,7 @@ def cmd_supervise(args):
         status = {"state": state, "want": want, "audit": audit if child else None,
                   "since_utc": since if child else None, "pid": child.pid if child else None,
                   "hosts": len(hosts_of(args.targets)) if Path(args.targets).is_file() else 0,
+                  "ports": len(hosts_of(args.ports)) if Path(args.ports).is_file() else 0,
                   "message": shown, "updated_utc": now_utc().strftime(UTC_FMT)}
         try:
             write_atomic(status_path, json.dumps(status))
@@ -1076,12 +1296,14 @@ files (in the home folder: --home, env NW_HOME, default the folder of this scrip
   DataAudit.db                 database
   targets.txt                  fping hosts, one per line, '#' starts a comment
   mtr_targets.txt              mtr hosts (optional)
-  audits/<UTC start>_audit<N>/ one folder per audit: meta.txt, fping.csv, fping_raw.log, mtr_*.csv
+  ports.txt                    port checks (optional): host:port[/probe] per line,
+                               probe tcp, ssh, tls, http or https
+  audits/<UTC start>_audit<N>/ one folder per audit: meta.txt, fping.csv, fping_raw.log, mtr_*.csv, ports.csv
   {SQL_DIR}/*.sql   reports (always next to the script)
 
 environment:
-  NW_HOME NW_DB NW_TZ NW_TARGETS NW_MTR_TARGETS NW_BR_ZONE NW_RUN_DIR
-  NW_FPING_PERIOD NW_FPING_REPORT NW_MTR_EVERY NW_MTR_COUNT
+  NW_HOME NW_DB NW_TZ NW_TARGETS NW_MTR_TARGETS NW_PORTS NW_BR_ZONE NW_RUN_DIR
+  NW_FPING_PERIOD NW_FPING_REPORT NW_MTR_EVERY NW_MTR_COUNT NW_PORT_EVERY NW_PORT_TIMEOUT
 
 datetimes are stored in UTC; --tz br shows dd/mm/aaaa HH:MM:SS in America/Sao_Paulo,
 --tz utc shows YYYY-MM-DDTHH:MM:SSZ. --since/--until read naive input in the --tz zone.
@@ -1134,8 +1356,8 @@ def build_parser():
     sub.add_parser = sub_parser
 
     r = sub.add_parser("run", parents=[common], formatter_class=fmt,
-                       help="monitor with fping and mtr into a new audit",
-                       description="Monitor with fping and mtr until Ctrl-C or SIGTERM. Creates a new audit in the database "
+                       help="monitor with fping, mtr and port checks into a new audit",
+                       description="Monitor with fping, mtr and the port checks until Ctrl-C or SIGTERM. Creates a new audit in the database "
                                    "and its own folder under HOME/audits/.",
                        epilog=f"example:\n  {PROG} run --fping-report 30 --mtr-every 600")
     r.add_argument("--targets", metavar="FILE", default=env("NW_TARGETS"), help="fping hosts (default: HOME/targets.txt)")
@@ -1148,6 +1370,11 @@ def build_parser():
                    help="s between the starts of mtr rounds (default: %(default)s)")
     r.add_argument("--mtr-count", metavar="N", type=int, default=int(env("NW_MTR_COUNT", "60")),
                    help="cycles per mtr round (default: %(default)s)")
+    r.add_argument("--ports", metavar="FILE", default=env("NW_PORTS"), help="port checks (default: HOME/ports.txt)")
+    r.add_argument("--port-every", metavar="S", type=int, default=int(env("NW_PORT_EVERY", "60")),
+                   help="s between the starts of port-check rounds (default: %(default)s)")
+    r.add_argument("--port-timeout", metavar="S", type=float, default=float(env("NW_PORT_TIMEOUT", "5")),
+                   help="s one port check waits for each answer (default: %(default)s)")
     r.add_argument("--no-db", action="store_true", help="write only the audit folder, not the database")
     r.set_defaults(func=cmd_run)
 
@@ -1217,6 +1444,7 @@ def build_parser():
     sv.add_argument("--targets", metavar="FILE", default=env("NW_TARGETS"), help="fping hosts (default: HOME/targets.txt)")
     sv.add_argument("--mtr-targets", metavar="FILE", default=env("NW_MTR_TARGETS"),
                     help="mtr hosts (default: HOME/mtr_targets.txt)")
+    sv.add_argument("--ports", metavar="FILE", default=env("NW_PORTS"), help="port checks (default: HOME/ports.txt)")
     sv.set_defaults(func=cmd_supervise)
 
     sub.add_parser("migrate", parents=[common], formatter_class=fmt,
@@ -1227,9 +1455,11 @@ def build_parser():
 
 
 def main(argv=None):
-    if hasattr(signal, "SIGPIPE"):
-        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     args = build_parser().parse_args(argv)
+    if hasattr(signal, "SIGPIPE"):
+        # Reports piped into head end quietly; run and supervise keep Python's default (ignored),
+        # so a port check writing to a socket the far end closed gets an error, not a dead audit.
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN if args.cmd in ("run", "supervise") else signal.SIG_DFL)
     env = os.environ.get
     if "home" not in args:
         args.home = env("NW_HOME", str(TOOL_DIR))
@@ -1244,6 +1474,7 @@ def main(argv=None):
     if args.cmd in ("run", "supervise"):
         args.targets = args.targets or str(home / "targets.txt")
         args.mtr_targets = args.mtr_targets or str(home / "mtr_targets.txt")
+        args.ports = args.ports or str(home / "ports.txt")
     try:
         args.func(args)
     except KeyboardInterrupt:

@@ -1,13 +1,14 @@
 # netaudit
 
 One tool that replaces `netwatch.sh` (fping + mtr capture and summary),
-`DataBaseAuditv1.py` (CSV to SQLite loader) and the five audit queries.
-Python 3.10+, standard library only; `fping` and `mtr` must be installed
-for `run`.
+`DataBaseAuditv1.py` (CSV to SQLite loader) and the five audit queries, and
+checks TCP ports (SSH, TLS, HTTP) every minute. Python 3.10+, standard
+library only; `fping` and `mtr` must be installed for `run`.
 
 ```sh
 cp targets.example.txt targets.txt          # then edit it
 cp mtr_targets.example.txt mtr_targets.txt  # optional
+cp ports.example.txt ports.txt              # optional: port checks
 
 ./netaudit.py run                 # monitor until Ctrl-C; creates a new audit and its folder
 ./netaudit.py audits              # list audits
@@ -34,10 +35,12 @@ netaudit/
   deploy/                            systemd unit and installer for the Pi hub
   sql/*.sql                          reports (always next to the script)
   targets.txt, mtr_targets.txt       your hosts (git-ignored)
+  ports.txt                          your port checks (git-ignored)
   DataAudit.db                       database (git-ignored)
   audits/                            git-ignored
     20261006T125713Z_audit3/         one folder per audit: <UTC start>_audit<id>
-      meta.txt fping.csv fping_raw.log mtr_<target>.csv mtr_errors.log targets.txt
+      meta.txt fping.csv fping_raw.log mtr_<target>.csv mtr_errors.log ports.csv
+      targets.txt mtr_targets.txt ports.txt   (the lists it started with)
 ```
 
 `Audits.folder` stores the folder path relative to the database. `import`
@@ -54,8 +57,8 @@ source's `meta.txt` is kept as `source_meta.txt`.
 - Exit status: 0 success, 1 error, 2 usage error, 130 interrupted.
 - `--format csv` on `report` and `audits` for spreadsheets; output into a
   pipe (`| head`) ends quietly.
-- Environment: `NW_HOME NW_DB NW_TZ NW_TARGETS NW_MTR_TARGETS NW_BR_ZONE
-  NW_FPING_PERIOD NW_FPING_REPORT NW_MTR_EVERY NW_MTR_COUNT`.
+- Environment: `NW_HOME NW_DB NW_TZ NW_TARGETS NW_MTR_TARGETS NW_PORTS NW_BR_ZONE
+  NW_FPING_PERIOD NW_FPING_REPORT NW_MTR_EVERY NW_MTR_COUNT NW_PORT_EVERY NW_PORT_TIMEOUT`.
 
 ## Datetimes
 
@@ -64,7 +67,7 @@ source's `meta.txt` is kept as `source_meta.txt`.
 | database, CSV, raw log, folder names | UTC, `2026-10-02T17:25:38Z` (`20261002T172538Z` in names) |
 | output with `--tz utc`    | UTC, `2026-10-02T17:25:38Z`                         |
 | output with `--tz br`     | America/Sao_Paulo, `02/10/2026 14:25:38`            |
-| `RedeAuditBR`, `MtrAuditBR` views | column `dataHoraBR` (fixed UTC-3)           |
+| `RedeAuditBR`, `MtrAuditBR`, `PortAuditBR` views | column `dataHoraBR` (fixed UTC-3) |
 
 Accepted input (`import`, `migrate`, `--since`, `--until`): ISO 8601 with
 or without an offset, `dd/mm/aaaa [HH:MM[:SS]]`, and Unix epoch seconds.
@@ -96,11 +99,74 @@ built into the shell since SQLite 3.35; not tested here).
 | `outages` | new | Each run of consecutive 100%-loss minutes, per host (the same as `summary`, in SQL). |
 | `correlated_events` | new | Minutes where at least `:min_share`% of hosts had loss or a spike at the same time. When most hosts, including the LAN ones, are hit in the same minute, the cause is probably near the monitoring machine (its Wi-Fi, its load) rather than at the hosts. |
 | `mtr_hops` | new | Per target and hop over all mtr rounds. |
+| `ports` | new | Per port check: share of checks up, how the others ended (error, refused, timeout, unreachable), p50/p95 TCP connect time, mean whole-check time and the last result. |
+| `port_outages` | new | Each run of consecutive checks that were not up, per target, with how they ended. |
+| `port_timeline` | new | Every check of one target (`--host` is the host, or the whole `host:port/probe`). |
 
 Limits worth knowing: fping reports only min/avg/max per interval, so the
 percentiles describe **minute averages**, not single pings, and `sd_ms` is
 not RFC 3550 jitter. `loss_pct` from fping is rounded to whole percent;
 the packet-weighted figures use `sent`/`recv` and are exact.
+
+## Port checks
+
+`ports.txt` lists services to check every minute (`--port-every`, default
+60 s), next to the pings. One per line, `host:port` or `host:port/probe`,
+then an optional label; `[v6 address]:port` for IPv6:
+
+```
+192.168.1.10:22          pi ssh          -> ssh (the default for 22)
+192.168.1.10:8883        mqtt broker     -> tls (8883)
+192.168.1.10:8080        chirpstack ui   -> http (8080)
+example.com:443          public site     -> https (443)
+192.168.1.10:5432/tcp    postgres        -> tcp: connect only
+```
+
+Each check opens a TCP connection and then goes as far as its probe:
+
+| probe | after connecting | "up" means |
+|---|---|---|
+| `tcp` | nothing | something accepted the connection |
+| `ssh` | reads the server's first line | it starts with `SSH-` (the banner is kept, e.g. `SSH-2.0-OpenSSH_9.2p1`); it never logs in |
+| `tls` | TLS handshake, **certificate not verified** | the handshake completes (the TLS version is kept) |
+| `http` | `GET /`, reads the status line | any status below 500 |
+| `https` | `tls`, then `http` | both |
+
+Without a probe: 22 `ssh`, 80 and 8080 `http`, 443 and 8443 `https`, 8883
+`tls`, anything else `tcp`. Every check ends as one of:
+
+| result | meaning | board |
+|---|---|---|
+| `up` | connected and the probe passed | ● up |
+| `error` | connected, but the probe failed (no banner, TLS failure, HTTP 5xx, silence) | ◆ |
+| `refused` | the host answered with a reset: it is up, nothing listens on the port | ✕ |
+| `timeout` | no answer in `--port-timeout` (default 5 s): host down or a firewall dropping | ✕ |
+| `unreachable` | the name did not resolve, or the network said no route | ✕ |
+
+`PortAudit` keeps `connect_ms` (the TCP handshake, roughly one round trip;
+also for `refused`, since the reset is an answer) and `check_ms` (the whole
+check with its probe). The checks of a round run in parallel (up to 16), so
+one slow target does not delay the others.
+
+Why Python and not `nc`: the checks run inside `netaudit run`, which is
+already a Python process, as one more thread. `nc -z` only does the `tcp`
+probe; TLS, HTTP and SSH would each need another program (`openssl
+s_client`, `curl`) and parsing of its output. In Python each check is a
+`socket.create_connection` plus the standard `ssl` module: no process per
+check, the three failure kinds come back as three different exceptions, and
+the timing is measured in the same place. It needs no privilege and no
+extra package on the Pi.
+
+What it cannot tell: a probe proves that something answered the way the
+protocol starts, not that the service works (an MQTT broker that accepts
+TLS but refuses every client is "up"). `tls` does not check the certificate
+(LAN devices are usually self-signed), so it does not warn before one
+expires either. UDP services (the LoRa gateway's packet forwarder, for
+example) cannot be checked this way: UDP has no handshake, so a silent port
+and a dropped packet look the same. Every check is a real connection, so it
+shows in the service's own log; for sshd, one short line per minute
+("Connection closed by ... [preauth]" or similar; the exact text depends on
+the version, not checked here).
 
 ## Web viewer
 
@@ -121,11 +187,43 @@ keeps the report and its parameters (`#name=outages&audit=latest`), so a view
 can be bookmarked. Loss columns carry a signal and a glyph: `◆` partial loss
 or an outage count, `✕` total loss.
 
+### The board
+
+The **Last 60 minutes** panel has one tile per fping host and per port
+check, from the latest audit (refreshed every minute):
+
+- the state now, as a bracketed word with its glyph (`[ ● UP ]`, `[ ◆ LOSS ]`,
+  `[ ✕ REFUSED ]`), and the latest latency as the tile's figure;
+- a sparkline of the latency over the hour: the ping average, or the TCP
+  connect time of the checks that came up (a refused or timed-out minute
+  leaves a gap rather than a figure that is not a latency);
+- a strip of 60 marks, one per minute, newest on the right. The state is
+  carried twice: by SPRAWL's signal colors (acid up, voltage loss or error,
+  alarm down, a hairline for no data) and by the height of the mark (6, 12,
+  20 px), so problems stand out in grayscale and to colorblind readers too.
+  Pointing at the strip, or focusing it and using the arrow keys, shows
+  that minute's figures; the same numbers are in the reports' tables.
+
+`host_timeline` and `port_timeline` draw a chart above their table: the
+latency line and, on the same time axis below it, the strip of states, as
+two plots rather than one with two y axes. The line breaks over gaps longer
+than three report intervals (between audits, for example).
+
+Design choices checked against a data-visualization guide: one hue per job
+(ice for the line, the status colors only for states), hairline grids,
+values in the tooltip in text colors rather than series colors, a legend
+for the four states, and a table behind every chart. The status colors
+pass the colorblind-separation check on SPRAWL's surface (worst pair, acid
+and voltage, ΔE 11 for deuteranopia); they fail its "lightness band" check,
+which is meant for categorical series, and the heights are there as the
+second channel anyway. SPRAWL's square corners replace the guide's rounded
+bar ends.
+
 What it will not do, by design: write to the database (each request opens a
 read-only connection), run SQL sent by the page (only the files in `sql/`, with
 bound parameters), run longer than 15 s or return more than 5000 rows per
 report, or start anything itself. It writes two kinds of files only: the
-monitor's wish (`monitor.want`) and the host lists. There is no login; keep it
+monitor's wish (`monitor.want`) and the three host lists. There is no login; keep it
 on the LAN.
 
 ### Starting and stopping audits from the page
@@ -159,8 +257,8 @@ page  <--GET api/monitor--   server.py  <--reads heartbeat--   /run/netaudit/mon
 
 ### Editing the host lists from the page
 
-The **Hosts** panel shows `targets.txt` (fping) and `mtr_targets.txt` (mtr)
-from `NW_HOME` (`data/` on the Pi) as text, in the same format as by hand: one
+The **Hosts** panel shows `targets.txt` (fping), `mtr_targets.txt` (mtr) and
+`ports.txt` (port checks) from `NW_HOME` (`data/` on the Pi) as text, in the same format as by hand: one
 host per line, an optional label after it, `#` for comments. **Save** sends
 both lists (`POST api/targets`) and the server writes them only if every line
 passes:
@@ -170,6 +268,8 @@ passes:
   of fping and mtr, so this is what keeps `-f /etc/shadow` or `--help` from
   ever reaching them as options. fping and mtr are run without a shell, so
   `;` or `$(...)` were never commands, but they are refused as hosts too;
+- in `ports.txt`, `host:port[/probe]` with a port from 1 to 65535 and one of
+  the five probes;
 - no host twice, no control characters, at most 64 hosts and 16 KiB per list;
 - `targets.txt` keeps at least one host (`mtr_targets.txt` may be empty).
 
@@ -201,7 +301,7 @@ the `location` block and the hub card live in the portmap repository
 
 | service | what | privileges |
 |---|---|---|
-| `netaudit-monitor` | `netaudit supervise`: starts and stops `netaudit run` (fping + mtr into `data/DataAudit.db` and `data/audits/`) as `data/monitor.want` says | only `CAP_NET_RAW` (raw ICMP), listens on nothing |
+| `netaudit-monitor` | `netaudit supervise`: starts and stops `netaudit run` (fping, mtr and the port checks into `data/DataAudit.db` and `data/audits/`) as `data/monitor.want` says | only `CAP_NET_RAW` (raw ICMP; the port checks need none), listens on nothing |
 | `netaudit` | the page on 127.0.0.1:8766; writes only `data/monitor.want` and the host lists | none; reachable only from the Pi (nginx) |
 
 Both run as the owner of the checkout, with the system read-only except
@@ -215,7 +315,8 @@ sudo ~/netaudit/deploy/install.sh --monitor
 ```
 
 The first time, the installer copies the example host lists into
-`data/targets.txt` and `data/mtr_targets.txt` and prints the Pi's gateway.
+`data/targets.txt`, `data/mtr_targets.txt` and `data/ports.txt` (all of its
+lines commented out) and prints the Pi's gateway.
 Nothing is recorded until you press **Start** on the page, so edit the lists
 first, in the Hosts panel or by hand.
 

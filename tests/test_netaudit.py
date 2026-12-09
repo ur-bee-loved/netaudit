@@ -147,7 +147,7 @@ def test_every_bundled_report_runs(imported):
     listing = cli(home, "report").stdout
     for sql in sorted((TOOL.parent / "sql").glob("*.sql")):
         assert sql.stem in listing
-        extra = ["--host", "10.0.0.9"] if sql.stem == "host_timeline" else []
+        extra = ["--host", "10.0.0.9"] if sql.stem in ("host_timeline", "port_timeline") else []
         r = cli(home, "report", sql.stem, *extra)
         assert r.returncode == 0, (sql.stem, r.stderr)
 
@@ -257,7 +257,7 @@ def test_unsanitized_db_is_refused_until_migrated(tmp_path):
     with sqlite3.connect(db) as c:
         assert c.execute("SELECT auditDate FROM Audits").fetchone() == ("2026-10-05T20:39:30Z",)
         assert c.execute("SELECT dateTime FROM RedeAudit").fetchone() == ("2026-10-02T17:25:38Z",)
-        assert c.execute("PRAGMA user_version").fetchone() == (2,)
+        assert c.execute("PRAGMA user_version").fetchone() == (na.SCHEMA_VERSION,)
         assert "folder" in {r[1] for r in c.execute("PRAGMA table_info(Audits)")}
 
     assert cli(tmp_path, "migrate").returncode == 0
@@ -275,7 +275,8 @@ def test_version1_db_is_upgraded_in_place(tmp_path):
         c.execute("PRAGMA user_version = 1")
     assert cli(tmp_path, "audits").returncode == 0
     with sqlite3.connect(db) as c:
-        assert c.execute("PRAGMA user_version").fetchone() == (2,)
+        assert c.execute("PRAGMA user_version").fetchone() == (na.SCHEMA_VERSION,)
+        assert "PortAudit" in {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
 def test_snapshot_copies_into_a_file_or_folder(tmp_path):

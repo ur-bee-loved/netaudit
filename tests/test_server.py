@@ -287,7 +287,7 @@ def test_monitor_unit_keeps_only_raw_sockets_and_shares_the_data_folder():
 
 def test_installer_seeds_the_host_lists_from_examples_that_exist():
     install = (APP / "deploy" / "install.sh").read_text(encoding="utf-8")
-    for name in ("targets.txt", "mtr_targets.txt"):
+    for name in ("targets.txt", "mtr_targets.txt", "ports.txt"):
         assert f"copy_example {name}" in install
         assert (APP / name.replace(".txt", ".example.txt")).is_file()
 
@@ -490,13 +490,13 @@ def get_hosts(base):
     return body
 
 
-def post_hosts(base, fping, mtr, versions, **headers):
-    body = json.dumps({"fping": fping, "mtr": mtr, "base": versions}).encode()
+def post_hosts(base, fping, mtr, versions, ports="", **headers):
+    body = json.dumps({"fping": fping, "mtr": mtr, "ports": ports, "base": versions}).encode()
     return get(base + "api/targets", "POST", body, {"Content-Type": "application/json", **headers})
 
 
 def versions(view):
-    return {"fping": view["fping"]["version"], "mtr": view["mtr"]["version"]}
+    return {key: view[key]["version"] for key in ("fping", "mtr", "ports")}
 
 
 def test_host_lists_are_read_from_home(monitored):
@@ -577,7 +577,8 @@ def test_host_files_follow_the_netaudit_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("NW_TARGETS", str(tmp_path / "elsewhere.txt"))
     monkeypatch.delenv("NW_MTR_TARGETS", raising=False)
     files = srv.host_files(tmp_path / "home")
-    assert files == {"fping": tmp_path / "elsewhere.txt", "mtr": tmp_path / "home" / "mtr_targets.txt"}
+    assert files == {"fping": tmp_path / "elsewhere.txt", "mtr": tmp_path / "home" / "mtr_targets.txt",
+                     "ports": tmp_path / "home" / "ports.txt"}
 
 
 def test_host_lists_are_not_offered_without_a_home(base):
