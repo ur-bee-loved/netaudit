@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -377,7 +378,7 @@ def test_monitor_api_rejects_bad_bodies(monitored, body):
     assert not (home / na.MONITOR_WANT).exists()
 
 
-def test_only_the_monitor_accepts_post(monitored):
+def test_only_the_monitor_and_the_host_lists_accept_post(monitored):
     base, _, run = monitored
     heartbeat(run)
     assert get(base + "api/report", "POST", b"{}", {"Content-Type": "application/json"})[0] == 405
@@ -447,3 +448,137 @@ def test_same_origin_ignores_the_port_nginx_drops():
     assert srv.same_origin({"Host": "127.0.0.1:8766", "Origin": "http://127.0.0.1:8766"})
     assert not srv.same_origin({"Host": "pi.lan", "Origin": "http://other.lan"})
     assert not srv.same_origin({"Host": "pi.lan", "Sec-Fetch-Site": "cross-site"})
+
+
+# ---------------------------------------------------------------- host lists
+
+@pytest.mark.parametrize("host", ["192.168.1.1", "1.1.1.1", "::1", "2001:4860:4860::8888", "fe80::1%eth0",
+                                  "gateway", "pi.lan", "dns.google.", "a-b.example.com", "xn--bcher-kva.example"])
+def test_host_ok_takes_addresses_and_names(host):
+    assert na.host_ok(host)
+
+
+@pytest.mark.parametrize("host", ["-x", "--help", "-c100", "1.2.3", "300.1.1.1", "a..b", "-gateway", "gateway-",
+                                  "host;reboot", "$(id)", "a/b", "x" * 64, ("a." * 127) + "bc", "under_score"])
+def test_host_ok_refuses_options_and_junk(host):
+    assert not na.host_ok(host)
+
+
+def test_check_hosts_points_at_the_lines():
+    text = "# comment\n\n192.168.1.1  gateway\n-x\nGATEWAY.lan\ngateway.lan dup\nbad\x07\n"
+    assert na.check_hosts(text) == [(4, "'-x' is not an IP address or host name"),
+                                    (6, "gateway.lan is already on line 5"), (7, "control character")]
+    assert na.check_hosts("# only comments\n", required=True) == [(0, "needs at least one host")]
+    assert na.check_hosts("") == []
+    many = "".join(f"10.0.0.{i}\n" for i in range(na.MAX_HOSTS + 1))
+    assert na.check_hosts(many)[0][0] == 0
+    assert na.hosts_in("8.8.8.8  google\n  # x\n1.1.1.1\n") == ["8.8.8.8", "1.1.1.1"]
+
+
+def test_monitor_problem_names_a_bad_hand_edited_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(na.shutil, "which", lambda c: f"/usr/bin/{c}")
+    (tmp_path / "targets.txt").write_text("1.1.1.1\n")
+    (tmp_path / "mtr_targets.txt").write_text("8.8.8.8\n--report-wide\n")
+    assert na.monitor_problem(tmp_path / "targets.txt") is None
+    assert na.monitor_problem(tmp_path / "targets.txt", tmp_path / "mtr_targets.txt") == (
+        "mtr_targets.txt line 2: '--report-wide' is not an IP address or host name")
+
+
+def get_hosts(base):
+    status, body = get_json(base + "api/targets")
+    assert status == 200
+    return body
+
+
+def post_hosts(base, fping, mtr, versions, **headers):
+    body = json.dumps({"fping": fping, "mtr": mtr, "base": versions}).encode()
+    return get(base + "api/targets", "POST", body, {"Content-Type": "application/json", **headers})
+
+
+def versions(view):
+    return {"fping": view["fping"]["version"], "mtr": view["mtr"]["version"]}
+
+
+def test_host_lists_are_read_from_home(monitored):
+    base, home, _ = monitored
+    (home / "targets.txt").write_text("# fping\n192.168.1.1 gateway\n1.1.1.1\n")
+    view = get_hosts(base)
+    assert view["fping"]["file"] == "targets.txt" and view["fping"]["hosts"] == 2
+    assert view["fping"]["text"].startswith("# fping")
+    assert view["mtr"] == {**view["mtr"], "file": "mtr_targets.txt", "text": "", "hosts": 0}
+    assert view["max_hosts"] == na.MAX_HOSTS
+
+
+def test_saving_host_lists_writes_both_files(monitored):
+    base, home, _ = monitored
+    (home / "targets.txt").write_text("1.1.1.1\n")
+    os.chmod(home / "targets.txt", 0o640)
+    view = get_hosts(base)
+    status, _, raw = post_hosts(base, "# lan\r\n192.168.1.1  gateway\r\n8.8.8.8", "8.8.8.8", versions(view),
+                                Origin=base.rstrip("/"), **{"Sec-Fetch-Site": "same-origin"})
+    assert status == 200, raw
+    saved = json.loads(raw)
+    assert (home / "targets.txt").read_text() == "# lan\n192.168.1.1  gateway\n8.8.8.8\n"
+    assert (home / "mtr_targets.txt").read_text() == "8.8.8.8\n"
+    assert stat.S_IMODE((home / "targets.txt").stat().st_mode) == 0o640
+    assert na.hosts_of(home / "targets.txt") == ["192.168.1.1", "8.8.8.8"]
+    assert saved["fping"]["hosts"] == 2 and saved["fping"]["version"] != view["fping"]["version"]
+    assert not list(home.glob(".*.tmp"))
+
+
+def test_bad_hosts_save_nothing_and_say_where(monitored):
+    base, home, _ = monitored
+    (home / "targets.txt").write_text("1.1.1.1\n")
+    view = get_hosts(base)
+    status, _, raw = post_hosts(base, "1.1.1.1\n-f /etc/shadow\n", "8.8.8.8 ; reboot\n$(reboot)\n", versions(view))
+    body = json.loads(raw)
+    assert status == 400 and body["error"].startswith("nothing saved")
+    assert body["problems"] == [
+        {"list": "fping", "line": 2, "message": "'-f' is not an IP address or host name"},
+        {"list": "mtr", "line": 2, "message": "'$(reboot)' is not an IP address or host name"}]
+    assert (home / "targets.txt").read_text() == "1.1.1.1\n" and not (home / "mtr_targets.txt").exists()
+    status, _, raw = post_hosts(base, "# nothing\n", "", versions(view))
+    assert status == 400 and json.loads(raw)["problems"][0]["message"] == "needs at least one host"
+
+
+def test_a_list_changed_since_loading_is_not_overwritten(monitored):
+    base, home, _ = monitored
+    (home / "targets.txt").write_text("1.1.1.1\n")
+    view = get_hosts(base)
+    (home / "targets.txt").write_text("1.1.1.1\n9.9.9.9 edited over ssh\n")
+    status, _, raw = post_hosts(base, "1.1.1.1\n8.8.8.8\n", "", versions(view))
+    assert status == 409 and "targets.txt changed" in json.loads(raw)["error"]
+    assert "9.9.9.9" in (home / "targets.txt").read_text()
+
+
+@pytest.mark.parametrize("headers, code", [
+    ({"Origin": "http://evil.example"}, 403),
+    ({"Sec-Fetch-Site": "cross-site"}, 403),
+    ({"Content-Type": "text/plain"}, 415),
+])
+def test_host_lists_refuse_cross_site_posts(monitored, headers, code):
+    base, home, _ = monitored
+    (home / "targets.txt").write_text("1.1.1.1\n")
+    view = get_hosts(base)
+    assert post_hosts(base, "8.8.8.8\n", "", versions(view), **headers)[0] == code
+    assert (home / "targets.txt").read_text() == "1.1.1.1\n"
+
+
+@pytest.mark.parametrize("body", [b'{"fping": "1.1.1.1"}', b'{"fping": 1, "mtr": "", "base": {}}',
+                                  b'{"fping": "1.1.1.1", "mtr": "", "base": "x"}', b"[]",
+                                  b"x" * (srv.HOSTS_POST + 1)])
+def test_host_lists_reject_bad_bodies(monitored, body):
+    base, home, _ = monitored
+    assert get(base + "api/targets", "POST", body, {"Content-Type": "application/json"})[0] == 400
+    assert not (home / "targets.txt").exists()
+
+
+def test_host_files_follow_the_netaudit_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("NW_TARGETS", str(tmp_path / "elsewhere.txt"))
+    monkeypatch.delenv("NW_MTR_TARGETS", raising=False)
+    files = srv.host_files(tmp_path / "home")
+    assert files == {"fping": tmp_path / "elsewhere.txt", "mtr": tmp_path / "home" / "mtr_targets.txt"}
+
+
+def test_host_lists_are_not_offered_without_a_home(base):
+    assert get(base + "api/targets")[0] == 404

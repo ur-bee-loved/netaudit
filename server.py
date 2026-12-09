@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """netaudit web viewer: the audits and SQL reports of a netaudit database, read-only,
-plus start and stop of the supervised monitor.
+plus start and stop of the supervised monitor and its host lists.
 
 Standard library only. It never writes to the database: every request opens
 its own read-only connection, runs one of the reports in sql/ with bound
-parameters, and closes it. There is no way to send SQL from the page. The one
-thing it writes is the word in monitor.want that the supervisor
-("netaudit supervise") acts on.
+parameters, and closes it. There is no way to send SQL from the page. What it
+writes is the word in monitor.want that the supervisor ("netaudit supervise")
+acts on, and the two host lists (targets.txt, mtr_targets.txt), only after
+every host in them is checked to be an IP address or a host name.
 
 All URLs are relative, so it works at / and under a path prefix behind a
 reverse proxy (the Pi hub serves it at /netaudit/). Under systemd
@@ -15,6 +16,7 @@ stops cleanly on SIGTERM.
 """
 
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
@@ -22,7 +24,9 @@ import re
 import signal
 import socket
 import sqlite3
+import stat
 import sys
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -42,6 +46,8 @@ REPORT_NAME = re.compile(r"[a-z0-9_]{1,64}")
 NUMBER = re.compile(r"-?\d{1,9}(\.\d{1,6})?")
 NUMERIC_PARAMS = ("spike_ms", "min_share")
 MAX_POST = 1024
+HOSTS_POST = 2 * na.MAX_HOSTS_TEXT + 1024
+HOST_LISTS = {"fping": ("targets.txt", "NW_TARGETS"), "mtr": ("mtr_targets.txt", "NW_MTR_TARGETS")}
 
 CSP = ("default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; "
        "style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
@@ -51,9 +57,13 @@ mimetypes.add_type("text/javascript", ".js")
 
 
 class ApiError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, **extra):
         super().__init__(message)
         self.status = status
+        self.extra = extra
+
+    def payload(self):
+        return {"error": str(self), **self.extra}
 
 
 def die(msg, code=1):
@@ -308,6 +318,94 @@ def same_origin(headers):
     return urllib.parse.urlsplit(origin).hostname == host
 
 
+# ---------------------------------------------------------------- host lists
+
+hosts_lock = threading.Lock()
+
+
+def host_files(home):
+    """The lists the supervisor reads: NW_TARGETS and NW_MTR_TARGETS, as for netaudit, else in home."""
+    return {key: Path(os.environ.get(env) or Path(home) / name).expanduser() for key, (name, env) in HOST_LISTS.items()}
+
+
+def list_view(path):
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot read {path.name}: {exc}") from exc
+    return {"file": path.name, "text": text, "hosts": len(na.hosts_in(text)),
+            "version": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]}
+
+
+def hosts_view(control):
+    if control is None:
+        raise ApiError(HTTPStatus.NOT_FOUND, "no host lists here")
+    return {**{key: list_view(path) for key, path in host_files(control[0]).items()}, "max_hosts": na.MAX_HOSTS}
+
+
+def write_list(path, text):
+    """Replace a list in one step, keeping its permissions (0640 for a new one)."""
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o640
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def save_hosts(control, body):
+    """POST api/targets {"fping": text, "mtr": text, "base": {"fping": version, "mtr": version}}.
+    base is the versions the page loaded: a list changed since then (by hand, or in another
+    tab) is not overwritten."""
+    texts, problems = {}, []
+    for key in HOST_LISTS:
+        text = body.get(key)
+        if not isinstance(text, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} must be the text of the list")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if text and not text.endswith("\n"):
+            text += "\n"
+        texts[key] = text
+        problems += [{"list": key, "line": n, "message": msg} for n, msg in na.check_hosts(text, required=key == "fping")]
+    base = body.get("base")
+    if not isinstance(base, dict):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "base must hold the versions the page loaded")
+    if problems:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "nothing saved: fix the marked lines", problems=problems)
+    with hosts_lock:
+        current = hosts_view(control)
+        changed = [current[key]["file"] for key in HOST_LISTS if current[key]["version"] != base.get(key)]
+        if changed:
+            raise ApiError(HTTPStatus.CONFLICT, f"nothing saved: {' and '.join(changed)} changed since this page "
+                                                "loaded it; reload the lists and edit again")
+        try:
+            for key, path in host_files(control[0]).items():
+                if texts[key] != current[key]["text"]:
+                    write_list(path, texts[key])
+        except OSError as exc:
+            raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot save: {exc}") from exc
+        return hosts_view(control)
+
+
+def ask_monitor(control, body, tz):
+    """POST api/monitor {"action": "start" | "stop"}: only asks the supervisor."""
+    action = body.get("action")
+    if action not in ("start", "stop"):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "action must be start or stop")
+    if not monitor_view(control, tz)["available"]:
+        raise ApiError(HTTPStatus.CONFLICT, "the monitor service is not running on this machine")
+    try:
+        na.set_want(control[0], "run" if action == "start" else "stop")
+    except OSError as exc:
+        raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot ask the monitor: {exc}") from exc
+    return HTTPStatus.ACCEPTED, monitor_view(control, tz)
+
+
 # ---------------------------------------------------------------- http
 
 def make_handler(db, web_dir, default_tz="br", quiet=False, control=None):
@@ -342,11 +440,13 @@ def make_handler(db, web_dir, default_tz="br", quiet=False, control=None):
         def do_GET(self, head=False):
             parts = urllib.parse.urlsplit(self.path)
             query = {k: v[-1].strip() for k, v in urllib.parse.parse_qs(parts.query).items()}
-            if parts.path == "/api/monitor":
+            local = {"/api/monitor": lambda: monitor_view(control, tz_of(query, default_tz)),
+                     "/api/targets": lambda: hosts_view(control)}.get(parts.path)
+            if local is not None:
                 try:
-                    return self.send_json(HTTPStatus.OK, monitor_view(control, tz_of(query, default_tz)), head)
+                    return self.send_json(HTTPStatus.OK, local(), head)
                 except ApiError as exc:
-                    return self.send_json(exc.status, {"error": str(exc)}, head)
+                    return self.send_json(exc.status, exc.payload(), head)
             route = ROUTES.get(parts.path)
             if route is None:
                 if parts.path.startswith("/api/"):
@@ -355,7 +455,7 @@ def make_handler(db, web_dir, default_tz="br", quiet=False, control=None):
             try:
                 return self.send_json(HTTPStatus.OK, route(db, query, default_tz), head)
             except ApiError as exc:
-                return self.send_json(exc.status, {"error": str(exc)}, head)
+                return self.send_json(exc.status, exc.payload(), head)
 
         def do_HEAD(self):
             self.do_GET(head=True)
@@ -369,9 +469,12 @@ def make_handler(db, web_dir, default_tz="br", quiet=False, control=None):
         do_PUT = do_PATCH = do_DELETE = refuse
 
         def do_POST(self):
-            """POST api/monitor {"action": "start" | "stop"}: the only request that changes anything,
-            and it only asks the supervisor; the database stays read-only here."""
-            if urllib.parse.urlsplit(self.path).path != "/api/monitor":
+            """The only requests that change anything: api/monitor asks the supervisor to start or
+            stop, api/targets saves the host lists. The database stays read-only here."""
+            posts = {"/api/monitor": (MAX_POST, lambda body: ask_monitor(control, body, default_tz)),
+                     "/api/targets": (HOSTS_POST, lambda body: (HTTPStatus.OK, save_hosts(control, body)))}
+            limit, action = posts.get(urllib.parse.urlsplit(self.path).path, (0, None))
+            if action is None:
                 return self.refuse()
             if not same_origin(self.headers):
                 return self.send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request refused"})
@@ -381,22 +484,21 @@ def make_handler(db, web_dir, default_tz="br", quiet=False, control=None):
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if not 0 < length <= MAX_POST:
-                return self.send_json(HTTPStatus.BAD_REQUEST, {"error": f"body must be 1 to {MAX_POST} bytes"})
+            if not 0 < length <= limit:
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"error": f"body must be 1 to {limit} bytes"})
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 return self.send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON"})
-            action = body.get("action") if isinstance(body, dict) else None
-            if action not in ("start", "stop"):
-                return self.send_json(HTTPStatus.BAD_REQUEST, {"error": "action must be start or stop"})
-            if not monitor_view(control, default_tz)["available"]:
-                return self.send_json(HTTPStatus.CONFLICT, {"error": "the monitor service is not running on this machine"})
+            if not isinstance(body, dict):
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"error": "send a JSON object"})
+            if control is None:
+                return self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             try:
-                na.set_want(control[0], "run" if action == "start" else "stop")
-            except OSError as exc:
-                return self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"cannot ask the monitor: {exc}"})
-            self.send_json(HTTPStatus.ACCEPTED, monitor_view(control, default_tz))
+                status, payload = action(body)
+            except ApiError as exc:
+                return self.send_json(exc.status, exc.payload())
+            self.send_json(status, payload)
 
         def serve_static(self, path, head=False):
             path = urllib.parse.unquote(path)
@@ -430,7 +532,8 @@ def build_parser():
                                        "  ./server.py --open                    the database in this folder\n"
                                        "  ./server.py --db data/DataAudit.db    another database\n\n"
                                        "environment: NW_WEB_HOST NW_WEB_PORT NW_DB NW_HOME NW_RUN_DIR NW_TZ\n"
-                                       "  (NW_HOME holds monitor.want and NW_RUN_DIR the monitor's heartbeat;\n"
+                                       "  NW_TARGETS NW_MTR_TARGETS\n"
+                                       "  (NW_HOME holds monitor.want and the host lists, NW_RUN_DIR the monitor's heartbeat;\n"
                                        "   without a running 'netaudit supervise' the page cannot start audits)\n\n"
                                        "exit status: 0 success, 1 error, 2 usage error, 130 interrupted")
     add_help(p)

@@ -106,7 +106,8 @@ the packet-weighted figures use `sent`/`recv` and are exact.
 
 `server.py` serves a page of the audits and reports, in the SPRAWL design
 system shared with the Pi hub and portmap, and, where the supervised monitor
-runs (the Pi), Start and Stop buttons for audits. Standard library only.
+runs (the Pi), Start and Stop buttons for audits and an editor for the host
+lists. Standard library only.
 
 ```sh
 ./server.py --open                         # the database in this folder, http://localhost:8766/
@@ -123,7 +124,9 @@ or an outage count, `✕` total loss.
 What it will not do, by design: write to the database (each request opens a
 read-only connection), run SQL sent by the page (only the files in `sql/`, with
 bound parameters), run longer than 15 s or return more than 5000 rows per
-report, or start anything itself. There is no login; keep it on the LAN.
+report, or start anything itself. It writes two kinds of files only: the
+monitor's wish (`monitor.want`) and the host lists. There is no login; keep it
+on the LAN.
 
 ### Starting and stopping audits from the page
 
@@ -154,10 +157,38 @@ page  <--GET api/monitor--   server.py  <--reads heartbeat--   /run/netaudit/mon
   `NW_HOME=~/netaudit/data NW_RUN_DIR=/run/netaudit ~/netaudit/netaudit.py monitor start`
   (`stop`, `status`).
 
+### Editing the host lists from the page
+
+The **Hosts** panel shows `targets.txt` (fping) and `mtr_targets.txt` (mtr)
+from `NW_HOME` (`data/` on the Pi) as text, in the same format as by hand: one
+host per line, an optional label after it, `#` for comments. **Save** sends
+both lists (`POST api/targets`) and the server writes them only if every line
+passes:
+
+- the host is an IP address (v4 or v6) or a DNS name (letters, digits, `-`
+  and dots, no label starting or ending with `-`). The hosts become arguments
+  of fping and mtr, so this is what keeps `-f /etc/shadow` or `--help` from
+  ever reaching them as options. fping and mtr are run without a shell, so
+  `;` or `$(...)` were never commands, but they are refused as hosts too;
+- no host twice, no control characters, at most 64 hosts and 16 KiB per list;
+- `targets.txt` keeps at least one host (`mtr_targets.txt` may be empty).
+
+Otherwise nothing is saved and the panel lists the lines to fix. Each list is
+replaced in one step (`os.replace`), keeping its permissions. If a list
+changed after the page loaded it (edited over SSH, or saved from another
+tab), the save is refused instead of overwriting it; **Reload** loads what is
+on disk. The supervisor checks the same rules before starting an audit, so a
+bad line typed by hand is reported in the Monitor panel instead of reaching
+fping.
+
+A running audit keeps the hosts it started with (it copied them into its
+folder); the panel says so. Stop and Start to use the new lists.
+
 Requests from other sites are refused: the POST must be JSON (which makes a
 browser ask first, and the server never agrees), and `Origin` and
 `Sec-Fetch-Site` must name this host. Not covered, because there is no login:
-anyone on the LAN can start or stop an audit, and a DNS-rebinding page, which
+anyone on the LAN can start or stop an audit or change the host lists
+(and so make the Pi ping up to 64 hosts of their choice), and a DNS-rebinding page, which
 makes the browser believe the Pi is its own site, is not detected. These are
 the same limits as portmap's editing.
 
@@ -171,7 +202,7 @@ the `location` block and the hub card live in the portmap repository
 | service | what | privileges |
 |---|---|---|
 | `netaudit-monitor` | `netaudit supervise`: starts and stops `netaudit run` (fping + mtr into `data/DataAudit.db` and `data/audits/`) as `data/monitor.want` says | only `CAP_NET_RAW` (raw ICMP), listens on nothing |
-| `netaudit` | the page on 127.0.0.1:8766; writes only `data/monitor.want` | none; reachable only from the Pi (nginx) |
+| `netaudit` | the page on 127.0.0.1:8766; writes only `data/monitor.want` and the host lists | none; reachable only from the Pi (nginx) |
 
 Both run as the owner of the checkout, with the system read-only except
 `data/`. Splitting them keeps the page, which has no login, away from the one
@@ -186,7 +217,7 @@ sudo ~/netaudit/deploy/install.sh --monitor
 The first time, the installer copies the example host lists into
 `data/targets.txt` and `data/mtr_targets.txt` and prints the Pi's gateway.
 Nothing is recorded until you press **Start** on the page, so edit the lists
-first.
+first, in the Hosts panel or by hand.
 
 - Hosts are read when an audit starts: after editing them, Stop and Start.
 - `sudo systemctl stop netaudit-monitor` ends a running audit cleanly too,
