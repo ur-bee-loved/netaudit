@@ -1,0 +1,72 @@
+/* SPRAWL design tokens, copied unchanged from portmap's web/css/sprawl-tokens.css
+   so every page on the hub draws from the same values. Change values there
+   first and copy them here. netaudit.css uses nothing but these names. */
+:root {
+  color-scheme: dark;
+
+  /* grounds, dark to light */
+  --void: #0d0d0d;
+  --deck: #13161b;
+  --plate: #1b1f26;
+  --seam: #2a303a;
+  --wire: #646c7f;
+  --static: #848b9e;
+  --chrome: #c0c0c0;
+  --flash: #ffffff;
+
+  /* signals */
+  --hotwire: #ff2d78;
+  --hotwire-bright: #ff5fa0;
+  --ice: #00e5ff;
+  --acid: #00ff9f;
+  --voltage: #ffcc00;
+  --voltage-bright: #ffe066;
+  --alarm: #ff5a1f;
+  --arc: #4a90ff;
+  --uv: #9d8cff;
+
+  /* semantic names */
+  --bg: var(--void);
+  --surface: var(--deck);
+  --raised: var(--plate);
+  --divider: var(--seam);
+  --border: var(--wire);
+  --text: var(--chrome);
+  --text-muted: var(--static);
+  --text-strong: var(--flash);
+  --accent: var(--hotwire);
+  --on-accent: var(--void);
+  --focus: var(--ice);
+  --link: var(--ice);
+  --success: var(--acid);
+  --warning: var(--voltage);
+  --danger: var(--alarm);
+  --info: var(--arc);
+
+  /* type */
+  --font-display: "Archivo", "Arial Black", "Helvetica Neue", sans-serif;
+  --font-text: "Archivo", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", "JetBrainsMono Nerd Font", ui-monospace, monospace;
+  --font-readout: "JetBrains Mono", ui-monospace, monospace;
+
+  /* space */
+  --space-2: 2px;
+  --space-4: 4px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-24: 24px;
+  --space-32: 32px;
+  --space-48: 48px;
+  --space-64: 64px;
+
+  /* edges */
+  --radius-0: 0;
+  --offset-slab: 8px 8px 0 var(--voltage);
+  --notch-s: 6px;
+  --notch-m: 10px;
+  --notch-l: 16px;
+  --stroke-hair: 1px;
+  --stroke-rule: 2px;
+  --stroke-bar: 4px;
+}

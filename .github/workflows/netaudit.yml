@@ -22,12 +22,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install fping, mtr and the test tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fping mtr-tiny
           python -m pip install pytest "ruff==0.16.10"
       - name: Lint
-        run: python -m ruff check --isolated netaudit.py tests
-      - name: Tests
+        run: python -m ruff check --isolated netaudit.py server.py tests
+      - name: Lint the install script
+        run: shellcheck deploy/install.sh
+      - name: Python tests
         run: python -m pytest -q tests
+      - name: JavaScript tests
+        run: node --test web/tests/*.test.mjs

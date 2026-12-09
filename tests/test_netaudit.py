@@ -276,3 +276,22 @@ def test_version1_db_is_upgraded_in_place(tmp_path):
     assert cli(tmp_path, "audits").returncode == 0
     with sqlite3.connect(db) as c:
         assert c.execute("PRAGMA user_version").fetchone() == (2,)
+
+
+def test_snapshot_copies_into_a_file_or_folder(tmp_path):
+    db = tmp_path / "DataAudit.db"
+    conn = na.open_db(db)
+    conn.execute("INSERT INTO Audits (auditDate, source) VALUES ('2026-10-05T21:00:00Z', 'test')")
+    conn.commit()
+    conn.close()
+    out = tmp_path / "out"
+    out.mkdir()
+    na.main(["--db", str(db), "snapshot", str(out)])
+    na.main(["--db", str(db), "snapshot", str(tmp_path / "copy.db")])
+    for copy in (out / "DataAudit.db", tmp_path / "copy.db"):
+        rows = sqlite3.connect(copy).execute("SELECT auditDate, source FROM Audits").fetchall()
+        assert rows == [("2026-10-05T21:00:00Z", "test")]
+    assert not list(tmp_path.glob("*.tmp")) and not list(out.glob("*.tmp"))
+    with pytest.raises(SystemExit) as exc:
+        na.main(["--db", str(db), "snapshot", str(db)])
+    assert exc.value.code == 2

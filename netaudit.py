@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 
 try:
@@ -237,7 +238,11 @@ def open_db_readonly(path):
     if not Path(path).is_file():
         die(f"no database: {path}")
     open_db(path).close()
-    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    return add_sqrt(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True))
+
+
+def add_sqrt(conn):
+    """The reports use sqrt(), which SQLite builds without the math functions lack."""
     try:
         conn.execute("SELECT sqrt(4)")
     except sqlite3.OperationalError:
@@ -493,7 +498,7 @@ def default_route():
 def cmd_run(args):
     for c in ("fping", "mtr"):
         if not shutil.which(c):
-            die(f"missing: {c} (sudo dnf install {c})")
+            die(f"missing: {c} (Raspberry Pi OS/Debian: sudo apt install fping mtr-tiny; Fedora: sudo dnf install {c})")
     targets = Path(args.targets)
     mtr_targets = Path(args.mtr_targets)
     if not targets.is_file() or not hosts_of(targets):
@@ -760,6 +765,28 @@ def cmd_audits(args):
     conn.close()
 
 
+def cmd_snapshot(args):
+    src = Path(args.db)
+    if not src.is_file():
+        die(f"no database: {src}")
+    dest = Path(args.dest).expanduser()
+    if dest.is_dir():
+        dest = dest / src.name
+    if dest.exists() and dest.resolve() == src.resolve():
+        die("the copy cannot replace the database itself", 2)
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        with closing(sqlite3.connect(src.resolve().as_uri() + "?mode=ro", uri=True, timeout=20)) as s, \
+                closing(sqlite3.connect(tmp)) as d:
+            s.backup(d)
+        os.replace(tmp, dest)
+    except (OSError, sqlite3.Error) as e:
+        tmp.unlink(missing_ok=True)
+        die(f"cannot write {dest}: {e}")
+    print(dest)
+
+
 # ---------------------------------------------------------------- reports
 
 def read_report(path):
@@ -838,6 +865,7 @@ examples:
   {PROG} report latency --since 05/10/2026 --format csv > latency.csv
   {PROG} import ~/netaudit/2026-10-02/netwatch-1425
   {PROG} migrate                             convert an older database to UTC
+  {PROG} snapshot /tmp/DataAudit.db          consistent copy, e.g. for the web viewer
 
 files (in the home folder: --home, env NW_HOME, default the folder of this script):
   DataAudit.db                 database
@@ -958,6 +986,14 @@ def build_parser():
                        epilog=f"examples:\n  {PROG} import fping.csv\n  {PROG} import ~/netaudit/2026-10-02/netwatch-1425")
     i.add_argument("source", metavar="CSV_OR_FOLDER")
     i.set_defaults(func=cmd_import)
+
+    sn = sub.add_parser("snapshot", parents=[common], formatter_class=fmt,
+                        help="write a consistent copy of the database (safe while 'run' writes)",
+                        description="Copy the database with SQLite's backup API, so the copy is consistent even while "
+                                    "'run' is writing. The copy is written next to DEST and renamed into place.",
+                        epilog=f"example:\n  {PROG} snapshot /tmp/DataAudit.db")
+    sn.add_argument("dest", metavar="DEST", help="file or folder for the copy")
+    sn.set_defaults(func=cmd_snapshot)
 
     sub.add_parser("migrate", parents=[common], formatter_class=fmt,
                    help="convert an older database to UTC and the current schema",

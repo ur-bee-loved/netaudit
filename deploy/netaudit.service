@@ -1,0 +1,54 @@
+# netaudit's read-only web viewer as a service, behind the hub's nginx at /netaudit/.
+#
+# deploy/install.sh installs this file with your user, the checkout's folder
+# and the port filled in. To copy it by hand instead, change User=, the
+# /home/pi/netaudit paths and NW_WEB_PORT first.
+
+[Unit]
+Description=netaudit: read-only web viewer of the network audits
+After=network.target
+
+[Service]
+Type=notify
+User=pi
+Environment=NW_WEB_HOST=127.0.0.1
+Environment=NW_WEB_PORT=8766
+Environment=NW_DB=/home/pi/netaudit/data/DataAudit.db
+ExecStart=/usr/bin/python3 /home/pi/netaudit/server.py --quiet
+Restart=on-failure
+RestartSec=5
+
+# The page has no login and nginx on this machine is its only client, so it
+# listens on 127.0.0.1 and accepts nothing else, whatever the firewall says.
+IPAddressAllow=localhost
+IPAddressDeny=any
+
+# Sandbox: everything is read-only except data/, which holds the database
+# copy. The viewer only reads it; the write access is there for SQLite, which
+# needs to create its -shm file next to a database in WAL mode.
+UMask=0077
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/pi/netaudit/data
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

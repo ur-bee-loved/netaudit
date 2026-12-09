@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""netaudit web viewer: the audits and SQL reports of a netaudit database, read-only.
+
+Standard library only. It never writes to the database: every request opens
+its own read-only connection, runs one of the reports in sql/ with bound
+parameters, and closes it. There is no way to send SQL from the page.
+
+All URLs are relative, so it works at / and under a path prefix behind a
+reverse proxy (the Pi hub serves it at /netaudit/). Under systemd
+(deploy/netaudit.service, Type=notify) it reports when it is listening and
+stops cleanly on SIGTERM.
+"""
+
+import argparse
+import json
+import mimetypes
+import os
+import re
+import signal
+import socket
+import sqlite3
+import sys
+import time
+import urllib.parse
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import netaudit as na
+
+PROG = "netaudit-web"
+APP_DIR = Path(__file__).resolve().parent
+WEB_DIR = APP_DIR / "web"
+DEFAULT_PORT = 8766
+MAX_ROWS = 5000
+QUERY_SECONDS = 15
+REPORT_NAME = re.compile(r"[a-z0-9_]{1,64}")
+NUMBER = re.compile(r"-?\d{1,9}(\.\d{1,6})?")
+NUMERIC_PARAMS = ("spike_ms", "min_share")
+
+CSP = ("default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; "
+       "style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+       "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+mimetypes.add_type("text/javascript", ".js")
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def die(msg, code=1):
+    print(f"{PROG}: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def sd_notify(state):
+    """Send state lines ("READY=1", "STATUS=...") to systemd when it started us
+    with Type=notify. Does nothing otherwise."""
+    addr = os.environ.get("NOTIFY_SOCKET", "")
+    if not addr.startswith(("/", "@")):
+        return
+    if addr[0] == "@":
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(addr)
+            sock.sendall(state.encode("utf-8"))
+    except OSError as exc:
+        print(f"{PROG}: warning: cannot notify systemd: {exc}", file=sys.stderr)
+
+
+class Terminated(Exception):
+    """Raised in the main thread on SIGTERM, which is how systemd stops a service."""
+
+
+def raise_terminated(signum, frame):
+    raise Terminated
+
+
+# ---------------------------------------------------------------- database
+
+def connect(db):
+    """A read-only connection that gives up after QUERY_SECONDS."""
+    path = Path(db)
+    if not path.is_file():
+        raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, f"no database at {path.name}; copy one into the data folder")
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not {"Audits", "RedeAudit", "MtrAudit"} <= tables:
+            conn.close()
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE,
+                           f"{path.name} is not a current netaudit database; run 'netaudit migrate' on a copy first")
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 1 and na.unsanitized_count(conn):
+            conn.close()
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE,
+                           f"{path.name} has datetimes not yet in UTC; run 'netaudit migrate' on a copy first")
+    except sqlite3.Error as exc:
+        raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, f"cannot open {path.name}: {exc}") from None
+    deadline = time.monotonic() + QUERY_SECONDS
+    conn.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
+    return na.add_sqrt(conn)
+
+
+def tz_of(query, default):
+    tz = query.get("tz", default)
+    if tz not in ("utc", "br"):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "tz must be utc or br")
+    return tz
+
+
+def show_time(value, tz):
+    if not value:
+        return value
+    try:
+        return na.fmt_dt(value, tz)
+    except ValueError:
+        return value
+
+
+def audit_of(conn, value):
+    """'' or 'all' is every audit, 'latest' the newest, otherwise an id that must exist."""
+    if value in (None, "", "all"):
+        return None
+    if value == "latest":
+        audit = conn.execute("SELECT max(auditId) FROM Audits").fetchone()[0]
+        if audit is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, "the database has no audits yet")
+        return audit
+    if not value.isdigit() or int(value) < 1:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "audit must be an id, 'latest' or 'all'")
+    if conn.execute("SELECT 1 FROM Audits WHERE auditId = ?", (int(value),)).fetchone() is None:
+        raise ApiError(HTTPStatus.NOT_FOUND, f"no audit {value} in the database")
+    return int(value)
+
+
+def short_source(source):
+    """Imports store the absolute path they came from; the page shows only its last part."""
+    if source and "/" in source:
+        return f"import {Path(source).name}"
+    return source or ""
+
+
+def reports():
+    out = []
+    for path in na.available_reports():
+        _, desc, requires = na.read_report(path)
+        out.append({"name": path.stem, "description": desc, "requires": requires})
+    return out
+
+
+# ---------------------------------------------------------------- api
+
+def api_status(db, query, default_tz):
+    body = {"name": "netaudit", "version": na.VERSION, "tz": default_tz,
+            "tz_labels": {"utc": na.tz_label("utc"), "br": na.tz_label("br")}}
+    try:
+        conn = connect(db)
+    except ApiError as exc:
+        return {**body, "database": "missing", "error": str(exc)}
+    try:
+        n, last = conn.execute("SELECT count(*), max(auditId) FROM Audits").fetchone()
+        hosts = conn.execute("SELECT count(DISTINCT host) FROM RedeAudit").fetchone()[0]
+        latest = conn.execute("SELECT max(dateTime) FROM RedeAudit").fetchone()[0]
+    except sqlite3.Error as exc:
+        return {**body, "database": "error", "error": str(exc)}
+    finally:
+        conn.close()
+    tz = tz_of(query, default_tz)
+    return {**body, "database": "ok", "audits": n, "latest_audit": last, "hosts": hosts,
+            "last_sample": show_time(latest, tz)}
+
+
+def api_audits(db, query, default_tz):
+    tz = tz_of(query, default_tz)
+    conn = connect(db)
+    try:
+        rows = conn.execute(
+            "SELECT a.auditId, a.auditDate, a.source, a.folder, "
+            "(SELECT count(*) FROM RedeAudit r WHERE r.auditId = a.auditId), "
+            "(SELECT count(DISTINCT host) FROM RedeAudit r WHERE r.auditId = a.auditId), "
+            "(SELECT min(dateTime) FROM RedeAudit r WHERE r.auditId = a.auditId), "
+            "(SELECT max(dateTime) FROM RedeAudit r WHERE r.auditId = a.auditId), "
+            "(SELECT count(*) FROM MtrAudit m WHERE m.auditId = a.auditId) "
+            "FROM Audits a ORDER BY a.auditId DESC").fetchall()
+    except sqlite3.Error as exc:
+        raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot list audits: {exc}") from None
+    finally:
+        conn.close()
+    audits = [{"id": r[0], "created": show_time(r[1], tz), "source": short_source(r[2]),
+               "folder": Path(r[3]).name if r[3] else "", "rows": r[4], "hosts": r[5],
+               "first": show_time(r[6], tz), "last": show_time(r[7], tz), "mtr_rows": r[8]} for r in rows]
+    return {"tz": tz, "tz_label": na.tz_label(tz), "audits": audits}
+
+
+def api_hosts(db, query, default_tz):
+    conn = connect(db)
+    try:
+        audit = audit_of(conn, query.get("audit"))
+        hosts = [r[0] for r in conn.execute(
+            "SELECT host FROM RedeAudit WHERE (:a IS NULL OR auditId = :a) UNION "
+            "SELECT target FROM MtrAudit WHERE (:a IS NULL OR auditId = :a) ORDER BY 1", {"a": audit})]
+    finally:
+        conn.close()
+    return {"hosts": hosts}
+
+
+def api_reports(db, query, default_tz):
+    return {"reports": reports()}
+
+
+def api_report(db, query, default_tz):
+    name = query.get("name", "")
+    if not REPORT_NAME.fullmatch(name) or not (na.SQL_DIR / f"{name}.sql").is_file():
+        raise ApiError(HTTPStatus.NOT_FOUND, f"no report named {name!r}")
+    text, desc, requires = na.read_report(na.SQL_DIR / f"{name}.sql")
+    tz = tz_of(query, default_tz)
+    params = {"audit": None, "host": query.get("host") or None, "spike_ms": None, "min_share": None}
+    try:
+        params["since"] = na.bound(query.get("since") or None, tz)
+        params["until"] = na.bound(query.get("until") or None, tz, end=True)
+    except ValueError as exc:
+        raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+    for key in NUMERIC_PARAMS:
+        value = query.get(key, "")
+        if value:
+            if not NUMBER.fullmatch(value):
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} must be a number")
+            params[key] = float(value)
+    missing = [r for r in requires if params.get(r) is None]
+    if missing:
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"report {name} needs {missing[0]}")
+
+    conn = connect(db)
+    try:
+        params["audit"] = audit_of(conn, query.get("audit"))
+        cur = conn.execute(text, params)
+        rows = cur.fetchmany(MAX_ROWS + 1)
+        headers = [d[0] for d in cur.description]
+    except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc):
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE,
+                           f"the report took more than {QUERY_SECONDS} s; narrow it to one audit, host or period") from None
+        raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"{name}.sql: {exc}") from None
+    except sqlite3.Error as exc:
+        raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"{name}.sql: {exc}") from None
+    finally:
+        conn.close()
+
+    truncated = len(rows) > MAX_ROWS
+    rows = rows[:MAX_ROWS]
+    times = [h.endswith("_utc") for h in headers]
+    columns = []
+    for i, h in enumerate(headers):
+        if times[i]:
+            kind = "time"
+        elif rows and all(isinstance(r[i], (int, float)) or r[i] is None for r in rows):
+            kind = "number"
+        else:
+            kind = "text"
+        columns.append({"name": h[:-4] if times[i] else h, "kind": kind})
+    out_rows = [[show_time(v, tz) if t else v for v, t in zip(r, times)] for r in rows]
+    return {"report": name, "description": desc, "tz": tz, "tz_label": na.tz_label(tz), "audit": params["audit"],
+            "columns": columns, "rows": out_rows, "truncated": truncated, "max_rows": MAX_ROWS}
+
+
+ROUTES = {
+    "/api/status": api_status,
+    "/api/audits": api_audits,
+    "/api/hosts": api_hosts,
+    "/api/reports": api_reports,
+    "/api/report": api_report,
+}
+
+
+# ---------------------------------------------------------------- http
+
+def make_handler(db, web_dir, default_tz="br", quiet=False):
+    web_root = Path(web_dir).resolve()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = f"{PROG}/{na.VERSION}"
+
+        def version_string(self):
+            return self.server_version
+
+        def log_message(self, fmt, *args):
+            if not quiet:
+                sys.stderr.write(f"{self.address_string()} - {fmt % args}\n")
+
+        def common_headers(self, ctype, length):
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", CSP)
+
+        def send_json(self, status, payload, head=False):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.common_headers("application/json; charset=utf-8", len(body))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+
+        def do_GET(self, head=False):
+            parts = urllib.parse.urlsplit(self.path)
+            route = ROUTES.get(parts.path)
+            if route is None:
+                if parts.path.startswith("/api/"):
+                    return self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"}, head)
+                return self.serve_static(parts.path, head)
+            query = {k: v[-1].strip() for k, v in urllib.parse.parse_qs(parts.query).items()}
+            try:
+                return self.send_json(HTTPStatus.OK, route(db, query, default_tz), head)
+            except ApiError as exc:
+                return self.send_json(exc.status, {"error": str(exc)}, head)
+
+        def do_HEAD(self):
+            self.do_GET(head=True)
+
+        def refuse(self):
+            self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+            self.send_header("Allow", "GET, HEAD")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_POST = do_PUT = do_PATCH = do_DELETE = refuse
+
+        def serve_static(self, path, head=False):
+            path = urllib.parse.unquote(path)
+            rel = "index.html" if path in ("", "/") else path.lstrip("/")
+            target = (web_root / rel).resolve()
+            if not target.is_relative_to(web_root) or not target.is_file():
+                return self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"}, head)
+            body = target.read_bytes()
+            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype == "application/json":
+                ctype += "; charset=utf-8"
+            self.send_response(HTTPStatus.OK)
+            self.common_headers(ctype, len(body))
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
+
+    return Handler
+
+
+def add_help(parser):
+    parser.add_argument("-h", "--h", "--help", action="help", help="show this help and exit")
+
+
+def build_parser():
+    env = os.environ.get
+    home = Path(env("NW_HOME", str(na.TOOL_DIR))).expanduser()
+    p = argparse.ArgumentParser(prog=PROG, add_help=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                description="Serve a read-only web page of the audits and reports in a netaudit database.",
+                                epilog="examples:\n"
+                                       "  ./server.py --open                    the database in this folder\n"
+                                       "  ./server.py --db data/DataAudit.db    another database\n\n"
+                                       "environment: NW_WEB_HOST NW_WEB_PORT NW_DB NW_HOME NW_TZ\n\n"
+                                       "exit status: 0 success, 1 error, 2 usage error, 130 interrupted")
+    add_help(p)
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {na.VERSION}")
+    p.add_argument("--host", default=env("NW_WEB_HOST", "127.0.0.1"),
+                   help="address to listen on (env NW_WEB_HOST, default 127.0.0.1; 0.0.0.0 shares it on the LAN)")
+    p.add_argument("-p", "--port", type=int, default=int(env("NW_WEB_PORT", str(DEFAULT_PORT))),
+                   help=f"port (env NW_WEB_PORT, default {DEFAULT_PORT})")
+    p.add_argument("-d", "--db", metavar="FILE", default=env("NW_DB", str(home / "DataAudit.db")),
+                   help="SQLite database (env NW_DB, default: NW_HOME/DataAudit.db)")
+    p.add_argument("-t", "--tz", choices=("utc", "br"), default=env("NW_TZ", "br"),
+                   help="time zone the page starts in (env NW_TZ, default br)")
+    p.add_argument("--open", action="store_true", help="open the page in the default browser")
+    p.add_argument("-q", "--quiet", action="store_true", help="do not log requests")
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.tz not in ("utc", "br"):
+        die(f"NW_TZ must be utc or br, not {args.tz!r}", 2)
+    db = Path(args.db).expanduser()
+    try:
+        server = ThreadingHTTPServer((args.host, args.port), make_handler(db, WEB_DIR, args.tz, args.quiet))
+    except OSError as exc:
+        die(f"cannot listen on {args.host}:{args.port}: {exc.strerror or exc}")
+    server.daemon_threads = True
+    port = server.server_address[1]
+    wildcard = args.host in ("", "0.0.0.0", "::")
+    host = "localhost" if wildcard or args.host == "127.0.0.1" else args.host
+    url = f"http://{host}:{port}/"
+    state = "" if db.is_file() else " [missing: the page says so until it exists]"
+    print(f"{PROG} {na.VERSION}: {url}{' (all interfaces)' if wildcard else ''}  database: {db}{state}"
+          f"{'  Ctrl-C to stop' if sys.stderr.isatty() else ''}", file=sys.stderr)
+    if args.open:
+        webbrowser.open(url)
+    try:
+        signal.signal(signal.SIGTERM, raise_terminated)
+        sd_notify(f"READY=1\nSTATUS=listening on {args.host or '0.0.0.0'}:{port}, database {db}")
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 130
+    except Terminated:
+        return 0
+    finally:
+        sd_notify("STOPPING=1")
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

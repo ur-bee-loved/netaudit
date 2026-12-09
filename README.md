@@ -16,6 +16,8 @@ cp mtr_targets.example.txt mtr_targets.txt  # optional
 ./netaudit.py report availability -a latest
 ./netaudit.py import <fping.csv | netwatch folder>
 ./netaudit.py migrate             # convert an older database to UTC and the current schema
+./netaudit.py snapshot /tmp/DataAudit.db   # consistent copy, safe while run is writing
+./server.py --open                # read-only web page of the audits and reports
 ./netaudit.py -h                  # also --h, --help; every command has its own -h
 ```
 
@@ -27,6 +29,9 @@ unless `--home DIR` or `NW_HOME` says otherwise:
 ```
 netaudit/
   netaudit.py
+  server.py                          read-only web viewer (see "Web viewer")
+  web/                               its page, in the SPRAWL design system
+  deploy/                            systemd unit and installer for the Pi hub
   sql/*.sql                          reports (always next to the script)
   targets.txt, mtr_targets.txt       your hosts (git-ignored)
   DataAudit.db                       database (git-ignored)
@@ -97,8 +102,86 @@ percentiles describe **minute averages**, not single pings, and `sd_ms` is
 not RFC 3550 jitter. `loss_pct` from fping is rounded to whole percent;
 the packet-weighted figures use `sent`/`recv` and are exact.
 
+## Web viewer
+
+`server.py` serves a read-only page of the audits and reports, in the SPRAWL
+design system shared with the Pi hub and portmap. Standard library only.
+
+```sh
+./server.py --open                         # the database in this folder, http://localhost:8766/
+./server.py --db ~/netaudit/Audit/DataAudit.db
+```
+
+The page lists the audits, runs any report in `sql/` with the same parameters
+as `report` (audit, host, since/until, `spike_ms`, `min_share`), switches
+between Brazil time and UTC, and downloads the result as CSV. The address
+keeps the report and its parameters (`#name=outages&audit=latest`), so a view
+can be bookmarked. Loss columns carry a signal and a glyph: `◆` partial loss
+or an outage count, `✕` total loss.
+
+What it will not do, by design: write to the database (each request opens a
+read-only connection), run SQL sent by the page (only the files in `sql/`, with
+bound parameters), or run longer than 15 s or return more than 5000 rows per
+report. There is no login; keep it on the LAN.
+
+### On the Pi hub
+
+The Pi publishes the page at `http://<pi>/netaudit/` through the hub's nginx;
+the `location` block and the hub card live in the portmap repository
+(`deploy/nginx/hub.conf`, `hub/projects.json`). Two services, both from
+`deploy/`, share the folder `data/` of the checkout:
+
+| service | what | privileges |
+|---|---|---|
+| `netaudit-monitor` | `netaudit run` from boot: fping + mtr into `data/DataAudit.db` and `data/audits/` | only `CAP_NET_RAW` (raw ICMP), listens on nothing |
+| `netaudit` | the read-only page on 127.0.0.1:8766 | none; reachable only from the Pi (nginx) |
+
+Both run as the owner of the checkout, with the system read-only except
+`data/`. Splitting them keeps the page, which has no login, away from the one
+privilege the monitor needs.
+
+```sh
+sudo apt install fping mtr-tiny
+cd ~ && git clone https://github.com/ur-bee-loved/netaudit.git
+sudo ~/netaudit/deploy/install.sh --monitor
+```
+
+The first time, the installer copies the example host lists into
+`data/targets.txt` and `data/mtr_targets.txt` and does **not** start the
+monitor, so no audit records hosts you did not choose. It prints the Pi's
+gateway; edit the lists, then `sudo systemctl start netaudit-monitor`.
+
+- Every start of the monitor (boot, restart, a crash after 30 s) is a new
+  audit. `sudo systemctl restart netaudit-monitor` after editing the hosts.
+- `sudo systemctl stop netaudit-monitor` ends the audit cleanly (SIGTERM).
+- After a `git pull`, run the installer again (without options it also updates
+  the monitor once installed) or restart both services.
+- Log: `journalctl -u netaudit-monitor -f`; the audit folder keeps
+  `fping_raw.log` and `mtr_errors.log` as before.
+
+#### Bringing the laptop's audits along (optional, once)
+
+Stop the monitor first, so it is not writing into the file being replaced:
+
+```sh
+# on the laptop
+netaudit snapshot /tmp/DataAudit.db
+rsync -t /tmp/DataAudit.db <user>@<pi>:netaudit/data/DataAudit.db
+```
+```sh
+# on the Pi, before and after the copy
+sudo systemctl stop netaudit-monitor
+sudo systemctl start netaudit-monitor
+```
+
+`snapshot` uses SQLite's backup API, so the copy is consistent even while
+`run` is writing on the laptop; copying the live file with `cp` or `scp` can
+catch it half written. The old audits keep their ids, and the Pi's next audit
+continues the numbering.
+
 ## Tests
 
 ```sh
-python3 -m pytest netaudit/tests
+python3 -m pytest tests
+node --test web/tests/*.test.mjs
 ```

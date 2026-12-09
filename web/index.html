@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>netaudit // audits</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230d0d0d'/%3E%3Cpath d='M2 16h4l3-9 4 12 3-7h6' fill='none' stroke='%23ffcc00' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=JetBrains+Mono:wght@100..800&display=swap">
+  <link rel="stylesheet" href="css/sprawl-tokens.css">
+  <link rel="stylesheet" href="css/netaudit.css">
+  <script type="module" src="js/netaudit.js"></script>
+</head>
+<body>
+  <header class="band">
+    <div class="band__row">
+      <div class="brand">
+        <div class="prompt" aria-hidden="true"><span class="prompt__mark">&gt;_</span><span>NETWORK AUDIT</span></div>
+        <h1 class="slab">netaudit</h1>
+        <div class="brand__sub"><span>fping + mtr</span><span>read-only</span><span id="hub-link"><a class="hub-link" href="../">&#9664; Hub</a></span></div>
+      </div>
+      <div class="readouts" id="readouts" aria-label="Totals"></div>
+    </div>
+  </header>
+
+  <main class="view">
+    <p class="notice notice--fault" id="fault" role="alert" hidden></p>
+
+    <section class="panel" aria-labelledby="audits-title">
+      <header class="panel__head">
+        <h2 class="panel__title" id="audits-title">Audits</h2>
+        <span class="panel__meta" id="audits-meta"></span>
+      </header>
+      <div class="panel__body">
+        <div class="scroll" id="audits"></div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="report-title">
+      <header class="panel__head">
+        <h2 class="panel__title" id="report-title">Report</h2>
+        <span class="state" id="report-state" data-state="idle" role="status">IDLE</span>
+      </header>
+      <div class="panel__body">
+        <form class="controls" id="controls" autocomplete="off">
+          <label class="field field--wide">
+            <span class="field__label">Report</span>
+            <select id="f-report" name="name" required></select>
+          </label>
+          <label class="field">
+            <span class="field__label">Audit</span>
+            <select id="f-audit" name="audit"></select>
+          </label>
+          <label class="field">
+            <span class="field__label">Host</span>
+            <input id="f-host" name="host" list="host-list" placeholder="every host" spellcheck="false">
+            <datalist id="host-list"></datalist>
+          </label>
+          <label class="field">
+            <span class="field__label">Since</span>
+            <input id="f-since" name="since" placeholder="dd/mm/aaaa HH:MM" spellcheck="false">
+          </label>
+          <label class="field">
+            <span class="field__label">Until</span>
+            <input id="f-until" name="until" placeholder="dd/mm/aaaa" spellcheck="false">
+          </label>
+          <label class="field field--narrow" id="w-spike" hidden>
+            <span class="field__label">Spike ms</span>
+            <input id="f-spike" name="spike_ms" inputmode="decimal" placeholder="500">
+          </label>
+          <label class="field field--narrow" id="w-share" hidden>
+            <span class="field__label">Min share %</span>
+            <input id="f-share" name="min_share" inputmode="decimal" placeholder="50">
+          </label>
+          <fieldset class="field toggle">
+            <legend class="field__label">Times</legend>
+            <label><input type="radio" name="tz" value="br"><span>BR</span></label>
+            <label><input type="radio" name="tz" value="utc"><span>UTC</span></label>
+          </fieldset>
+          <div class="controls__actions">
+            <button class="btn btn--primary" type="submit">Run</button>
+            <button class="btn" type="button" id="csv" disabled>CSV</button>
+          </div>
+        </form>
+        <p class="hint" id="report-desc"></p>
+        <div class="result-meta" id="result-meta"></div>
+        <div class="scroll" id="result"></div>
+      </div>
+    </section>
+
+    <noscript><p class="notice">This page reads the database with a script. Without it, use the command line: netaudit report.</p></noscript>
+  </main>
+
+  <footer class="foot" id="foot"></footer>
+</body>
+</html>
