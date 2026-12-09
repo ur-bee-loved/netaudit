@@ -112,38 +112,53 @@ install_monitor() {
     done
     [[ -z $missing ]] || die "missing:$missing; install them with: sudo apt install fping mtr-tiny"
 
-    local new
+    local new group
+    group=$(stat -c %G -- "$APP_DIR")
     new=$(copy_example targets.txt "$user")
     copy_example mtr_targets.txt "$user" >/dev/null
+
+    # Before this version the unit ran "netaudit run" itself, so it recorded
+    # whenever it was up. If it is recording now, tell the supervisor to keep
+    # recording, instead of ending the audit on this update.
+    local resume=0
+    if grep -q 'netaudit.py run$' "$MONITOR_FILE" 2>/dev/null && systemctl is-active --quiet "$MONITOR" \
+        && [[ ! -f $APP_DIR/data/monitor.want ]]; then
+        resume=1
+    fi
 
     sed -e "s|^User=.*|User=$user|" \
         -e "s|/home/pi/netaudit|$APP_DIR|g" \
         "$APP_DIR/deploy/$MONITOR.service" >"$MONITOR_FILE.tmp"
     chmod 0644 "$MONITOR_FILE.tmp"
     mv -f "$MONITOR_FILE.tmp" "$MONITOR_FILE"
+    if ((resume)); then
+        printf 'run\n' >"$APP_DIR/data/monitor.want"
+        chown "$user:$group" "$APP_DIR/data/monitor.want"
+        chmod 0600 "$APP_DIR/data/monitor.want"
+        note "the monitor was recording: it goes on, in a new audit, under the supervisor"
+    fi
     systemctl daemon-reload
     systemctl enable --quiet "$MONITOR"
-
-    echo
-    if [[ $new == 1 ]]; then
-        note "created $APP_DIR/data/targets.txt and mtr_targets.txt from the examples;" \
-             "the monitor is enabled but NOT started, so no audit records the example hosts"
-        local gw
-        gw=$(ip route show default 2>/dev/null | awk '{print $3; exit}')
-        [[ -z $gw ]] || note "this machine's gateway is $gw; the example assumes 192.168.1.1"
-        echo "Edit the hosts, then start it:"
-        echo "  nano $APP_DIR/data/targets.txt"
-        echo "  sudo systemctl start $MONITOR"
-        return
-    fi
     # Type=simple: this returns at once, so look again after the first seconds.
     systemctl restart "$MONITOR"
-    sleep 5
+    sleep 4
     if ! systemctl is-active --quiet "$MONITOR"; then
         journalctl -u "$MONITOR" -n 20 --no-pager >&2 || true
         die "the monitor did not keep running; the log above says why"
     fi
-    note "monitor running as $user: a new audit started; hosts in $APP_DIR/data/targets.txt"
+
+    echo
+    note "monitor supervisor running as $user; audits start and stop from the page"
+    if [[ $new == 1 ]]; then
+        note "created $APP_DIR/data/targets.txt and mtr_targets.txt from the examples:" \
+             "edit them before the first Start"
+        local gw
+        gw=$(ip route show default 2>/dev/null | awk '{print $3; exit}')
+        [[ -z $gw ]] || note "this machine's gateway is $gw; the example assumes 192.168.1.1"
+        echo "  nano $APP_DIR/data/targets.txt"
+    fi
+    echo "Start or stop an audit: the Monitor panel of http://<this machine>/netaudit/, or"
+    echo "  sudo -u $user NW_HOME=$APP_DIR/data NW_RUN_DIR=/run/netaudit $APP_DIR/netaudit.py monitor start"
     echo "Status: systemctl status $MONITOR    Log: journalctl -u $MONITOR -f"
 }
 

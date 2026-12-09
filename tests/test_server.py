@@ -1,9 +1,12 @@
 import json
+import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -42,8 +45,8 @@ def db(tmp_path):
     return make_db(tmp_path / "DataAudit.db")
 
 
-def serve(db_path):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(Path(db_path), WEB, "br", quiet=True))
+def serve(db_path, control=None):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(Path(db_path), WEB, "br", quiet=True, control=control))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -56,8 +59,8 @@ def base(db):
     server.server_close()
 
 
-def get(url, method="GET"):
-    req = urllib.request.Request(url, method=method)
+def get(url, method="GET", body=None, headers=None):
+    req = urllib.request.Request(url, method=method, data=body, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=10) as res:
             return res.status, dict(res.headers), res.read()
@@ -268,7 +271,11 @@ def test_monitor_unit_keeps_only_raw_sockets_and_shares_the_data_folder():
     assert "ReadWritePaths=/home/pi/netaudit/data" in unit
     # A service has no login session to ask for a sleep inhibitor.
     assert "Environment=NW_INHIBITED=1" in unit
-    assert "ExecStart=/usr/bin/python3 /home/pi/netaudit/netaudit.py run" in unit
+    assert "ExecStart=/usr/bin/python3 /home/pi/netaudit/netaudit.py supervise" in unit
+    # The heartbeat lives in memory, and both services look for it in the same place.
+    assert "RuntimeDirectory=netaudit" in unit
+    assert "Environment=NW_RUN_DIR=/run/netaudit" in unit and "Environment=NW_RUN_DIR=/run/netaudit" in viewer
+    assert "Environment=NW_HOME=/home/pi/netaudit/data" in viewer
     # mtr-packet calls setuid(), which ~@privileged would kill.
     filters = [line for line in unit.splitlines() if line.startswith("SystemCallFilter=")]
     assert filters == ["SystemCallFilter=@system-service"] and "SystemCallErrorNumber=EPERM" in unit
@@ -282,3 +289,161 @@ def test_installer_seeds_the_host_lists_from_examples_that_exist():
     for name in ("targets.txt", "mtr_targets.txt"):
         assert f"copy_example {name}" in install
         assert (APP / name.replace(".txt", ".example.txt")).is_file()
+
+
+# ---------------------------------------------------------------- monitor control
+
+def heartbeat(run_dir, **fields):
+    status = {"state": "stopped", "want": "stop", "audit": None, "since_utc": None, "hosts": 2, "message": "",
+              "updated_utc": na.now_utc().strftime(na.UTC_FMT), **fields}
+    (run_dir / na.MONITOR_STATUS).write_text(json.dumps(status))
+
+
+@pytest.fixture
+def monitored(db, tmp_path):
+    home, run = tmp_path / "home", tmp_path / "run"
+    home.mkdir()
+    run.mkdir()
+    server = serve(db, control=(home, run))
+    yield f"http://127.0.0.1:{server.server_address[1]}/", home, run
+    server.shutdown()
+    server.server_close()
+
+
+def post_monitor(base, action, **headers):
+    body = json.dumps({"action": action}).encode()
+    return get(base + "api/monitor", "POST", body, {"Content-Type": "application/json", **headers})
+
+
+def test_want_file_round_trip(tmp_path):
+    assert na.read_want(tmp_path) == "stop"
+    na.set_want(tmp_path, "run")
+    assert na.read_want(tmp_path) == "run" and (tmp_path / na.MONITOR_WANT).read_text() == "run\n"
+    (tmp_path / na.MONITOR_WANT).write_text("please run\n")
+    assert na.read_want(tmp_path) == "stop"
+
+
+def test_heartbeat_missing_old_or_broken_is_offline(tmp_path):
+    assert na.read_monitor_status(tmp_path)["state"] == "offline"
+    heartbeat(tmp_path, state="recording", updated_utc="2026-01-01T00:00:00Z")
+    assert na.read_monitor_status(tmp_path)["state"] == "offline"
+    (tmp_path / na.MONITOR_STATUS).write_text("{not json")
+    assert na.read_monitor_status(tmp_path)["state"] == "offline"
+    heartbeat(tmp_path, state="recording", audit=3)
+    assert na.read_monitor_status(tmp_path)["state"] == "recording"
+
+
+def test_monitor_api_without_a_supervisor(monitored):
+    base, home, _ = monitored
+    status, body = get_json(base + "api/monitor")
+    assert status == 200 and body["state"] == "offline" and not body["available"]
+    status, _, raw = post_monitor(base, "start")
+    assert status == 409 and b"not running" in raw
+    assert not (home / na.MONITOR_WANT).exists()
+
+
+def test_monitor_api_start_and_stop_write_the_wish(monitored):
+    base, home, run = monitored
+    heartbeat(run, state="recording", want="run", audit=2, since_utc="2026-10-06T21:00:00Z")
+    status, body = get_json(base + "api/monitor?tz=br")
+    assert status == 200 and body["available"] and body["audit"] == 2 and body["since"] == "06/10/2026 18:00:00"
+    status, _, raw = post_monitor(base, "stop", Origin=base.rstrip("/"), **{"Sec-Fetch-Site": "same-origin"})
+    assert status == 202 and json.loads(raw)["want"] == "stop"
+    assert na.read_want(home) == "stop"
+    assert post_monitor(base, "start")[0] == 202 and na.read_want(home) == "run"
+
+
+@pytest.mark.parametrize("headers, code", [
+    ({"Origin": "http://evil.example"}, 403),
+    ({"Origin": "http://127.0.0.1.evil.example"}, 403),
+    ({"Origin": "null"}, 403),
+    ({"Sec-Fetch-Site": "cross-site"}, 403),
+    ({"Sec-Fetch-Site": "same-site"}, 403),
+    ({"Content-Type": "text/plain"}, 415),
+    ({"Content-Type": "application/x-www-form-urlencoded"}, 415),
+])
+def test_monitor_api_refuses_cross_site_and_form_posts(monitored, headers, code):
+    base, home, run = monitored
+    heartbeat(run)
+    assert post_monitor(base, "start", **headers)[0] == code
+    assert not (home / na.MONITOR_WANT).exists()
+
+
+@pytest.mark.parametrize("body", [b"{}", b'{"action": "reboot"}', b"[]", b"not json", b"x" * 2000])
+def test_monitor_api_rejects_bad_bodies(monitored, body):
+    base, home, run = monitored
+    heartbeat(run)
+    assert get(base + "api/monitor", "POST", body, {"Content-Type": "application/json"})[0] == 400
+    assert not (home / na.MONITOR_WANT).exists()
+
+
+def test_only_the_monitor_accepts_post(monitored):
+    base, _, run = monitored
+    heartbeat(run)
+    assert get(base + "api/report", "POST", b"{}", {"Content-Type": "application/json"})[0] == 405
+
+
+def wait_for(predicate, timeout=20):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.2)
+    raise AssertionError("timed out")
+
+
+@pytest.mark.skipif(not (shutil.which("fping") and shutil.which("mtr")), reason="fping and mtr are not installed")
+def test_supervisor_starts_stops_and_shuts_down_cleanly(tmp_path):
+    home, run = tmp_path / "home", tmp_path / "run"
+    home.mkdir()
+    (home / "targets.txt").write_text("127.0.0.1\n")
+    env = {**os.environ, "NW_RUN_DIR": str(run), "NW_FPING_REPORT": "1", "NW_FPING_PERIOD": "200"}
+    sup = subprocess.Popen([sys.executable, str(APP / "netaudit.py"), "--home", str(home), "supervise"], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    state = lambda: na.read_monitor_status(run)
+    db = home / "DataAudit.db"
+    try:
+        wait_for(lambda: state()["state"] == "stopped")
+        na.set_want(home, "run")
+        first = wait_for(lambda: state().get("audit"))
+        assert state()["state"] == "recording" and first == 1
+        wait_for(lambda: db.is_file() and sqlite3.connect(db).execute(
+            "SELECT count(*) FROM RedeAudit WHERE auditId = 1").fetchone()[0] >= 2)
+        na.set_want(home, "stop")
+        wait_for(lambda: state()["state"] == "stopped")
+        meta = next((home / "audits").glob("*_audit1")) / "meta.txt"
+        assert "stop:" in meta.read_text()
+        na.set_want(home, "run")
+        assert wait_for(lambda: state().get("audit")) == 2
+    finally:
+        sup.terminate()
+        sup.wait(timeout=45)
+    assert sup.returncode == 0, sup.stderr.read()
+    assert not (run / na.MONITOR_STATUS).exists()
+    assert "stop:" in (next((home / "audits").glob("*_audit2")) / "meta.txt").read_text()
+
+
+def test_supervisor_reports_missing_hosts_instead_of_starting(tmp_path):
+    home, run = tmp_path / "home", tmp_path / "run"
+    home.mkdir()
+    na.set_want(home, "run")
+    env = {**os.environ, "NW_RUN_DIR": str(run), "PATH": os.environ["PATH"]}
+    sup = subprocess.Popen([sys.executable, str(APP / "netaudit.py"), "--home", str(home), "supervise"], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        status = wait_for(lambda: na.read_monitor_status(run).get("message") and na.read_monitor_status(run))
+        assert status["state"] == "error" and status["audit"] is None
+        assert "targets.txt" in status["message"] or "missing" in status["message"]
+    finally:
+        sup.terminate()
+        sup.wait(timeout=20)
+    assert not (home / "audits").exists()
+
+
+def test_same_origin_ignores_the_port_nginx_drops():
+    # Behind the hub's nginx, Host is $host (no port) while the browser's Origin keeps it.
+    assert srv.same_origin({"Host": "pi.lan", "Origin": "http://pi.lan:8080", "Sec-Fetch-Site": "same-origin"})
+    assert srv.same_origin({"Host": "127.0.0.1:8766", "Origin": "http://127.0.0.1:8766"})
+    assert not srv.same_origin({"Host": "pi.lan", "Origin": "http://other.lan"})
+    assert not srv.same_origin({"Host": "pi.lan", "Sec-Fetch-Site": "cross-site"})

@@ -1,6 +1,7 @@
 // netaudit viewer. Every request is relative ("api/..."), so the page works at
 // / and under a prefix such as /netaudit/ behind the hub's nginx. The server
 // only runs the reports in sql/; this page chooses one and its parameters.
+// Start and stop only ask the monitor's supervisor (api/monitor); it decides.
 
 const $ = (id) => document.getElementById(id);
 const pad = (n) => String(n).padStart(2, '0');
@@ -12,6 +13,20 @@ const ui = {
   audits: [],
   last: null,
   seq: 0,
+  monitor: null,
+  monitorTimer: 0,
+  busy: false,
+};
+
+// Monitor states and how each one is shown; "stopping" and the second
+// "starting" are what the page shows between a click and the supervisor's answer.
+const MONITOR = {
+  recording: { state: 'ok', word: 'RECORDING' },
+  starting: { state: 'running', word: 'STARTING' },
+  stopping: { state: 'running', word: 'STOPPING' },
+  stopped: { state: 'idle', word: 'STOPPED' },
+  error: { state: 'error', word: 'ERROR' },
+  offline: { state: 'empty', word: 'NOT ON THIS MACHINE' },
 };
 
 export function el(tag, attrs = {}, ...children) {
@@ -28,6 +43,21 @@ export function el(tag, attrs = {}, ...children) {
 async function api(path, params = {}) {
   const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v != null && v !== ''));
   const res = await fetch(`api/${path}${query.size ? `?${query}` : ''}`, { cache: 'no-store', signal: AbortSignal.timeout(30000) });
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  return body;
+}
+
+async function post(path, payload) {
+  const res = await fetch(`api/${path}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    cache: 'no-store', signal: AbortSignal.timeout(10000),
+  });
   let body;
   try {
     body = await res.json();
@@ -127,8 +157,9 @@ function renderAudits() {
       onAuditChange();
       runReport();
     });
+    const live = ui.monitor?.state === 'recording' && ui.monitor.audit === a.id;
     return el('tr', { 'aria-current': selected ? 'true' : null },
-      el('td', { class: 'num' }, pick),
+      el('td', { class: 'num' }, pick, live ? el('span', { class: 'rec', title: 'recording now' }, 'REC') : null),
       ...[a.created, a.first, a.last, a.rows, a.hosts, a.mtr_rows, a.folder, a.source].map((v, i) => cell(columns[i + 1], v)));
   });
   box.replaceChildren(el('table', { class: 'data' },
@@ -274,6 +305,75 @@ function downloadCsv() {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
+// ---------------------------------------------------------------- monitor
+
+export function monitorShown(m) {
+  if (m.want === 'stop' && m.state === 'recording') return 'stopping';
+  if (m.want === 'run' && m.state === 'stopped') return 'starting';
+  return MONITOR[m.state] ? m.state : 'offline';
+}
+
+function renderMonitor(m) {
+  ui.monitor = m;
+  const shown = monitorShown(m);
+  setState($('monitor-state'), MONITOR[shown].state, MONITOR[shown].word);
+  const lines = {
+    recording: () => ['Audit ', el('strong', {}, `#${m.audit}`), ` recording since ${m.since} // ${m.hosts} hosts`],
+    starting: () => [m.audit ? `Opening audit #${m.audit}...` : 'Opening a new audit...'],
+    stopping: () => [`Ending audit #${m.audit}; it keeps everything recorded so far...`],
+    stopped: () => [`No audit running. Start opens a new audit with the ${m.hosts ?? 0} hosts in targets.txt.`],
+    error: () => [el('span', { class: 'fault' }, m.message || 'The monitor reports an error.')],
+    offline: () => ['The monitor service is not running on this machine, so audits cannot be started from here.'],
+  };
+  $('monitor-line').replaceChildren(...lines[shown]());
+  $('monitor-actions').hidden = !m.available;
+  $('mon-start').disabled = ui.busy || m.want === 'run';
+  $('mon-stop').disabled = ui.busy || m.want !== 'run';
+}
+
+async function refreshData() {
+  try {
+    if (await loadStatus()) {
+      await loadAudits();
+      loadHosts();
+      fault('');
+    }
+  } catch {
+    // The next poll tries again.
+  }
+}
+
+async function pollMonitor() {
+  clearTimeout(ui.monitorTimer);
+  let next = 10000;
+  try {
+    const before = ui.monitor;
+    const m = await api('monitor', { tz: ui.tz });
+    renderMonitor(m);
+    if (monitorShown(m) === 'starting' || monitorShown(m) === 'stopping') next = 2000;
+    if (before && (before.state !== m.state || before.audit !== m.audit)) await refreshData();
+  } catch {
+    renderMonitor({ state: 'offline', want: 'stop', available: false });
+  }
+  ui.monitorTimer = setTimeout(pollMonitor, document.hidden ? 30000 : next);
+}
+
+async function askMonitor(action) {
+  if (action === 'stop' && !window.confirm(`Stop audit #${ui.monitor?.audit ?? ''}? What it recorded stays; Start opens a new audit.`)) return;
+  ui.busy = true;
+  renderMonitor(ui.monitor);
+  try {
+    renderMonitor(await post('monitor', { action }));
+    fault('');
+  } catch (err) {
+    fault(`Monitor: ${err.message}`);
+  } finally {
+    ui.busy = false;
+    renderMonitor(ui.monitor);
+    pollMonitor();
+  }
+}
+
 // ---------------------------------------------------------------- start
 
 function storedTz() {
@@ -293,6 +393,7 @@ async function setTz(tz) {
     // Private windows may refuse storage; the choice then lasts for this visit.
   }
   await Promise.all([loadStatus(), loadAudits()]);
+  pollMonitor();
   if (ui.last) runReport();
 }
 
@@ -309,6 +410,12 @@ async function main() {
     return;
   }
   setPlaceholders();
+  $('mon-start').addEventListener('click', () => askMonitor('start'));
+  $('mon-stop').addEventListener('click', () => askMonitor('stop'));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) pollMonitor();
+  });
+  pollMonitor();
   for (const radio of document.querySelectorAll('input[name="tz"]')) {
     radio.checked = radio.value === ui.tz;
     radio.addEventListener('change', () => setTz(radio.value));

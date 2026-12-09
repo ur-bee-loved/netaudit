@@ -8,6 +8,7 @@ either in UTC or in Brazil's format (dd/mm/aaaa HH:MM:SS, America/Sao_Paulo).
 import argparse
 import csv
 import datetime as dt
+import json
 import math
 import os
 import re
@@ -18,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -787,6 +789,150 @@ def cmd_snapshot(args):
     print(dest)
 
 
+# ---------------------------------------------------------------- monitor control
+#
+# The supervisor ("supervise", the Pi's netaudit-monitor service) starts and
+# stops "run" as a child process. What it should do is one word in
+# HOME/monitor.want ("run" or "stop"), written by "monitor start|stop" or by
+# the web page; what it does is a heartbeat in RUN_DIR/monitor.json.
+
+MONITOR_WANT = "monitor.want"
+MONITOR_STATUS = "monitor.json"
+HEARTBEAT_S = 2
+STALE_S = 10
+RETRY_S = 30
+
+
+def run_dir_of(home):
+    return Path(os.environ.get("NW_RUN_DIR") or home).expanduser()
+
+
+def write_atomic(path, text):
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def read_want(home):
+    try:
+        return "run" if (Path(home) / MONITOR_WANT).read_text().strip() == "run" else "stop"
+    except OSError:
+        return "stop"
+
+
+def set_want(home, want):
+    write_atomic(Path(home) / MONITOR_WANT, f"{want}\n")
+
+
+def read_monitor_status(run_dir):
+    """The supervisor's last heartbeat; state 'offline' when there is none or it is older than STALE_S."""
+    try:
+        status = json.loads((Path(run_dir) / MONITOR_STATUS).read_text())
+        age = (now_utc() - parse_datetime(status["updated_utc"])).total_seconds()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"state": "offline"}
+    return {**status, "state": "offline"} if age > STALE_S else status
+
+
+def monitor_problem(targets):
+    missing = [c for c in ("fping", "mtr") if not shutil.which(c)]
+    if missing:
+        return f"missing: {' '.join(missing)} (sudo apt install fping mtr-tiny)"
+    if not Path(targets).is_file() or not hosts_of(targets):
+        return f"no hosts in {Path(targets).name}"
+    return None
+
+
+def audit_since(db, since):
+    try:
+        with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+            return conn.execute("SELECT max(auditId) FROM Audits WHERE auditDate >= ?", (since,)).fetchone()[0]
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def cmd_supervise(args):
+    home = Path(args.home).expanduser()
+    run_dir = run_dir_of(home)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    status_path = run_dir / MONITOR_STATUS
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    child, since, audit, message, retry_at = None, None, None, "", 0.0
+    cmd = [sys.executable, os.path.abspath(__file__), "--home", str(home), "--db", str(args.db),
+           "run", "--targets", args.targets, "--mtr-targets", args.mtr_targets]
+
+    def end_child():
+        child.send_signal(signal.SIGTERM)
+        try:
+            child.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+    print(f"supervising: {home / MONITOR_WANT} -> {status_path}", flush=True)
+    while not stop.is_set():
+        want = read_want(home)
+        if child is not None and child.poll() is not None:
+            message = f"the audit ended by itself (exit {child.returncode}); see journalctl -u netaudit-monitor"
+            child, retry_at = None, time.monotonic() + RETRY_S
+        if want == "stop":
+            if child is not None:
+                end_child()
+                child = None
+            message, retry_at = "", 0.0
+        elif child is None and time.monotonic() >= retry_at:
+            problem = monitor_problem(args.targets)
+            if problem:
+                message = problem
+            else:
+                since, audit, message = now_utc().strftime(UTC_FMT), None, ""
+                child = subprocess.Popen(cmd, env=dict(os.environ, NW_INHIBITED="1"))
+        if child is not None and audit is None:
+            audit = audit_since(args.db, since)
+
+        if child is not None:
+            state = "recording" if audit else "starting"
+        elif want == "run":
+            state = "error" if message else "starting"
+        else:
+            state = "stopped"
+        shown = message
+        if message and child is None and want == "run" and retry_at > time.monotonic():
+            shown += f"; retrying in {int(retry_at - time.monotonic())} s"
+        status = {"state": state, "want": want, "audit": audit if child else None,
+                  "since_utc": since if child else None, "pid": child.pid if child else None,
+                  "hosts": len(hosts_of(args.targets)) if Path(args.targets).is_file() else 0,
+                  "message": shown, "updated_utc": now_utc().strftime(UTC_FMT)}
+        try:
+            write_atomic(status_path, json.dumps(status))
+        except OSError as e:
+            print(f"warning: cannot write {status_path}: {e}", file=sys.stderr, flush=True)
+        stop.wait(HEARTBEAT_S)
+    if child is not None:
+        end_child()
+    status_path.unlink(missing_ok=True)
+
+
+def cmd_monitor(args):
+    home = Path(args.home).expanduser()
+    if args.action in ("start", "stop"):
+        try:
+            set_want(home, "run" if args.action == "start" else "stop")
+        except OSError as e:
+            die(f"cannot write {home / MONITOR_WANT}: {e}")
+        print(f"asked the monitor to {args.action}; it acts within {HEARTBEAT_S} s")
+    st = read_monitor_status(run_dir_of(home))
+    print(f"wanted: {read_want(home)}   monitor: {st['state']}")
+    if st["state"] == "offline":
+        print("the supervisor is not running (on the Pi: systemctl status netaudit-monitor)")
+    if st.get("audit"):
+        print(f"audit {st['audit']} since {fmt_dt(st['since_utc'], args.tz)}")
+    if st.get("message"):
+        print(st["message"])
+
+
 # ---------------------------------------------------------------- reports
 
 def read_report(path):
@@ -866,6 +1012,7 @@ examples:
   {PROG} import ~/netaudit/2026-10-02/netwatch-1425
   {PROG} migrate                             convert an older database to UTC
   {PROG} snapshot /tmp/DataAudit.db          consistent copy, e.g. for the web viewer
+  {PROG} monitor start                       start an audit through the supervisor (as the web page does)
 
 files (in the home folder: --home, env NW_HOME, default the folder of this script):
   DataAudit.db                 database
@@ -875,7 +1022,7 @@ files (in the home folder: --home, env NW_HOME, default the folder of this scrip
   {SQL_DIR}/*.sql   reports (always next to the script)
 
 environment:
-  NW_HOME NW_DB NW_TZ NW_TARGETS NW_MTR_TARGETS NW_BR_ZONE
+  NW_HOME NW_DB NW_TZ NW_TARGETS NW_MTR_TARGETS NW_BR_ZONE NW_RUN_DIR
   NW_FPING_PERIOD NW_FPING_REPORT NW_MTR_EVERY NW_MTR_COUNT
 
 datetimes are stored in UTC; --tz br shows dd/mm/aaaa HH:MM:SS in America/Sao_Paulo,
@@ -995,6 +1142,25 @@ def build_parser():
     sn.add_argument("dest", metavar="DEST", help="file or folder for the copy")
     sn.set_defaults(func=cmd_snapshot)
 
+    mo = sub.add_parser("monitor", parents=[common], formatter_class=fmt,
+                        help="start or stop the supervised monitor, or show its state",
+                        description="Ask the supervisor (the 'supervise' command, the Pi's netaudit-monitor service) to "
+                                    "start a new audit or stop the current one. The web page does the same.",
+                        epilog=f"on the Pi:\n  NW_HOME=~/netaudit/data NW_RUN_DIR=/run/netaudit {PROG} monitor start")
+    mo.add_argument("action", nargs="?", choices=("start", "stop", "status"), default="status")
+    mo.set_defaults(func=cmd_monitor)
+
+    sv = sub.add_parser("supervise", parents=[common], formatter_class=fmt,
+                        help="keep 'run' started or stopped as HOME/monitor.want says (a service)",
+                        description="Run as a service: start 'run' when HOME/monitor.want says run, stop it (SIGTERM) "
+                                    "when it says stop, and write a heartbeat to RUN_DIR/monitor.json "
+                                    "(env NW_RUN_DIR, default HOME). An audit that ends by itself is retried after "
+                                    f"{RETRY_S} s.")
+    sv.add_argument("--targets", metavar="FILE", default=env("NW_TARGETS"), help="fping hosts (default: HOME/targets.txt)")
+    sv.add_argument("--mtr-targets", metavar="FILE", default=env("NW_MTR_TARGETS"),
+                    help="mtr hosts (default: HOME/mtr_targets.txt)")
+    sv.set_defaults(func=cmd_supervise)
+
     sub.add_parser("migrate", parents=[common], formatter_class=fmt,
                    help="convert an older database to UTC and the current schema",
                    description="Back up the database, convert every datetime to UTC (naive values are read as "
@@ -1017,7 +1183,7 @@ def main(argv=None):
     if args.tz not in ("utc", "br"):
         die(f"NW_TZ must be utc or br, not {args.tz!r}", 2)
     args.audits_dir = home / "audits"
-    if args.cmd == "run":
+    if args.cmd in ("run", "supervise"):
         args.targets = args.targets or str(home / "targets.txt")
         args.mtr_targets = args.mtr_targets or str(home / "mtr_targets.txt")
     try:
