@@ -8,6 +8,7 @@ either in UTC or in Brazil's format (dd/mm/aaaa HH:MM:SS, America/Sao_Paulo).
 import argparse
 import csv
 import datetime as dt
+import ipaddress
 import json
 import math
 import os
@@ -28,7 +29,7 @@ try:
 except ImportError:
     ZoneInfo = None
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROG = "netaudit"
 TOOL_DIR = Path(__file__).resolve().parent
 SQL_DIR = TOOL_DIR / "sql"
@@ -112,14 +113,61 @@ def bound(value, tz, end=False):
     return d.strftime(UTC_FMT)
 
 
-def hosts_of(path):
+def hosts_in(text):
     hosts = []
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                hosts.append(line.split()[0])
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            hosts.append(line.split()[0])
     return hosts
+
+
+def hosts_of(path):
+    with open(path) as f:
+        return hosts_in(f.read())
+
+
+MAX_HOSTS = 64
+MAX_HOSTS_TEXT = 16384
+HOST_NAME = re.compile(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*\.?")
+
+
+def host_ok(host):
+    """An IP address or a DNS name. Nothing else reaches fping or mtr, so a host
+    can never be read as one of their options ("-x")."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    return (len(host) <= 254 and HOST_NAME.fullmatch(host) is not None
+            and re.fullmatch(r"[\d.]+", host) is None)
+
+
+def check_hosts(text, required=False):
+    """What is wrong with the text of a hosts file, as (line, message) pairs; line 0 is the whole file."""
+    if len(text) > MAX_HOSTS_TEXT:
+        return [(0, f"longer than {MAX_HOSTS_TEXT} characters")]
+    problems, seen = [], {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in line):
+            problems.append((n, "control character"))
+            continue
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        host = line.split()[0]
+        if not host_ok(host):
+            problems.append((n, f"{host[:64]!r} is not an IP address or host name"))
+        elif host.lower() in seen:
+            problems.append((n, f"{host} is already on line {seen[host.lower()]}"))
+        else:
+            seen[host.lower()] = n
+    if len(seen) > MAX_HOSTS:
+        problems.append((0, f"{len(seen)} hosts; the most is {MAX_HOSTS}"))
+    if required and not seen and not problems:
+        problems.append((0, "needs at least one host"))
+    return problems
 
 
 # ---------------------------------------------------------------- database
@@ -834,12 +882,22 @@ def read_monitor_status(run_dir):
     return {**status, "state": "offline"} if age > STALE_S else status
 
 
-def monitor_problem(targets):
+def monitor_problem(targets, mtr_targets=None):
     missing = [c for c in ("fping", "mtr") if not shutil.which(c)]
     if missing:
         return f"missing: {' '.join(missing)} (sudo apt install fping mtr-tiny)"
     if not Path(targets).is_file() or not hosts_of(targets):
         return f"no hosts in {Path(targets).name}"
+    for path in (Path(targets), Path(mtr_targets) if mtr_targets else None):
+        if path is None or not path.is_file():
+            continue
+        try:
+            bad = check_hosts(path.read_text())
+        except (OSError, UnicodeDecodeError) as e:
+            return f"cannot read {path.name}: {e}"
+        if bad:
+            line, msg = bad[0]
+            return f"{path.name}{f' line {line}' if line else ''}: {msg}"
     return None
 
 
@@ -883,7 +941,7 @@ def cmd_supervise(args):
                 child = None
             message, retry_at = "", 0.0
         elif child is None and time.monotonic() >= retry_at:
-            problem = monitor_problem(args.targets)
+            problem = monitor_problem(args.targets, args.mtr_targets)
             if problem:
                 message = problem
             else:

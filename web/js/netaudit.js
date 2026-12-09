@@ -2,6 +2,7 @@
 // / and under a prefix such as /netaudit/ behind the hub's nginx. The server
 // only runs the reports in sql/; this page chooses one and its parameters.
 // Start and stop only ask the monitor's supervisor (api/monitor); it decides.
+// The host lists (api/targets) are checked again by the server before it saves.
 
 const $ = (id) => document.getElementById(id);
 const pad = (n) => String(n).padStart(2, '0');
@@ -16,7 +17,11 @@ const ui = {
   monitor: null,
   monitorTimer: 0,
   busy: false,
+  hosts: null,
+  busyHosts: false,
 };
+
+const LISTS = ['fping', 'mtr'];
 
 // Monitor states and how each one is shown; "stopping" and the second
 // "starting" are what the page shows between a click and the supervisor's answer.
@@ -49,7 +54,7 @@ async function api(path, params = {}) {
   } catch {
     throw new Error(`HTTP ${res.status}`);
   }
-  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`), { status: res.status, body });
   return body;
 }
 
@@ -64,7 +69,7 @@ async function post(path, payload) {
   } catch {
     throw new Error(`HTTP ${res.status}`);
   }
-  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`), { status: res.status, body });
   return body;
 }
 
@@ -329,6 +334,7 @@ function renderMonitor(m) {
   $('monitor-actions').hidden = !m.available;
   $('mon-start').disabled = ui.busy || m.want === 'run';
   $('mon-stop').disabled = ui.busy || m.want !== 'run';
+  if (ui.hosts) renderHostsState();
 }
 
 async function refreshData() {
@@ -374,6 +380,108 @@ async function askMonitor(action) {
   }
 }
 
+// ---------------------------------------------------------------- hosts
+
+// The same rule as netaudit's hosts_in: the first word of every line that is
+// not blank and does not start with #.
+export function hostsIn(text) {
+  return text.split(/\r\n|\r|\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).map((l) => l.split(/\s+/)[0]);
+}
+
+const lf = (text) => text.replace(/\r\n?/g, '\n');
+
+function hostsChanged() {
+  return LISTS.some((key) => lf($(`h-${key}`).value) !== lf(ui.hosts[key].text));
+}
+
+function renderHostsState(problem) {
+  const changed = hostsChanged();
+  for (const key of LISTS) {
+    const n = hostsIn($(`h-${key}`).value).length;
+    $(`h-${key}-count`).textContent = `// ${n} ${n === 1 ? 'host' : 'hosts'}`;
+  }
+  if (problem) setState($('hosts-state'), 'error', 'NOT SAVED');
+  else if (changed) setState($('hosts-state'), 'empty', 'UNSAVED');
+  else setState($('hosts-state'), 'ok', 'SAVED');
+  const m = ui.monitor;
+  const line = [];
+  if (problem) line.push(el('span', { class: 'fault' }, problem));
+  else if (changed) line.push('Unsaved changes. ');
+  if (!problem && m?.state === 'recording') {
+    line.push(`Audit #${m.audit} keeps the list it started with; stop and start it to use ${changed ? 'these' : 'the saved'} hosts.`);
+  } else if (!problem && !changed) {
+    line.push('The next audit to start uses these lists.');
+  }
+  $('hosts-line').replaceChildren(...line);
+  $('hosts-save').disabled = ui.busyHosts || !changed;
+  $('hosts-revert').disabled = ui.busyHosts;
+}
+
+function showProblems(problems = []) {
+  const box = $('hosts-problems');
+  const file = (key) => ui.hosts?.[key]?.file ?? key;
+  box.replaceChildren(...problems.map((p) => el('li', {}, `${file(p.list)}${p.line ? ` line ${p.line}` : ''}: ${p.message}`)));
+  box.hidden = !problems.length;
+  for (const key of LISTS) {
+    if (problems.some((p) => p.list === key)) $(`h-${key}`).setAttribute('aria-invalid', 'true');
+    else $(`h-${key}`).removeAttribute('aria-invalid');
+  }
+}
+
+function fillHosts(view) {
+  ui.hosts = view;
+  for (const key of LISTS) {
+    $(`h-${key}`).value = view[key].text;
+    $(`h-${key}-file`).textContent = view[key].file;
+  }
+  showProblems();
+  renderHostsState();
+}
+
+async function loadHostLists() {
+  try {
+    fillHosts(await api('targets'));
+    $('hosts-panel').hidden = false;
+  } catch (err) {
+    $('hosts-panel').hidden = true;
+    if (err.status !== 404) fault(`Hosts: ${err.message}`);
+  }
+}
+
+async function revertHosts() {
+  if (ui.hosts && hostsChanged() && !window.confirm('Discard your changes and load the lists saved on this machine?')) return;
+  ui.busyHosts = true;
+  try {
+    fillHosts(await api('targets'));
+  } catch (err) {
+    renderHostsState(err.message);
+  } finally {
+    ui.busyHosts = false;
+    renderHostsState();
+  }
+}
+
+async function saveHosts() {
+  ui.busyHosts = true;
+  renderHostsState();
+  const payload = { base: {} };
+  for (const key of LISTS) {
+    payload[key] = $(`h-${key}`).value;
+    payload.base[key] = ui.hosts[key].version;
+  }
+  let problem = '';
+  try {
+    fillHosts(await post('targets', payload));
+    pollMonitor();
+  } catch (err) {
+    problem = err.message;
+    showProblems(err.body?.problems);
+  } finally {
+    ui.busyHosts = false;
+    renderHostsState(problem);
+  }
+}
+
 // ---------------------------------------------------------------- start
 
 function storedTz() {
@@ -412,6 +520,18 @@ async function main() {
   setPlaceholders();
   $('mon-start').addEventListener('click', () => askMonitor('start'));
   $('mon-stop').addEventListener('click', () => askMonitor('stop'));
+  for (const key of LISTS) {
+    $(`h-${key}`).addEventListener('input', () => {
+      $(`h-${key}`).removeAttribute('aria-invalid');
+      if (ui.hosts) renderHostsState();
+    });
+  }
+  $('hosts-save').addEventListener('click', saveHosts);
+  $('hosts-revert').addEventListener('click', revertHosts);
+  window.addEventListener('beforeunload', (event) => {
+    if (ui.hosts && hostsChanged()) event.preventDefault();
+  });
+  loadHostLists();
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) pollMonitor();
   });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { monitorShown, signalOf, toCsv } from '../js/netaudit.js';
+import { hostsIn, monitorShown, signalOf, toCsv } from '../js/netaudit.js';
 
 const num = (name) => ({ name, kind: 'number' });
 
@@ -36,4 +36,9 @@ test('the page shows the click before the supervisor answers', () => {
   assert.equal(monitorShown({ state: 'recording', want: 'run' }), 'recording');
   assert.equal(monitorShown({ state: 'error', want: 'run' }), 'error');
   assert.equal(monitorShown({ state: 'something new', want: 'stop' }), 'offline');
+});
+
+test('host counts follow netaudit: first word of each line that is not a comment', () => {
+  assert.deepEqual(hostsIn('# lan\r\n192.168.1.1  gateway\n\n  # off\n8.8.8.8\tdns\n'), ['192.168.1.1', '8.8.8.8']);
+  assert.deepEqual(hostsIn(''), []);
 });

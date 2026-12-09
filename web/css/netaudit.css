@@ -8,7 +8,7 @@
 *, *::before, *::after { box-sizing: border-box; }
 html { scroll-padding-top: var(--space-24); }
 body { display: flex; flex-direction: column; min-height: 100vh; margin: 0; background: var(--bg); color: var(--text); font: 400 15px/1.5 var(--font-text); }
-button, input, select { font: inherit; color: inherit; border-radius: var(--radius-0); }
+button, input, select, textarea { font: inherit; color: inherit; border-radius: var(--radius-0); }
 [hidden] { display: none !important; }
 ::selection { background: var(--hotwire); color: var(--on-accent); }
 :focus-visible { outline: var(--stroke-rule) solid var(--focus); outline-offset: 3px; }
@@ -99,6 +99,18 @@ button, input, select { font: inherit; color: inherit; border-radius: var(--radi
 .monitor__line .fault { color: var(--danger); }
 .monitor__actions { display: flex; gap: var(--space-8); }
 .monitor__actions .btn--primary { flex: none; min-width: 180px; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-16); }
+
+/* ---------- hosts ---------- */
+
+.hosts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: var(--space-16); }
+.field textarea { width: 100%; min-height: 240px; padding: var(--space-12); background: var(--void); border: var(--stroke-hair) solid var(--border); color: var(--text-strong); font: 400 14px/1.6 var(--font-mono); resize: vertical; tab-size: 8; }
+.field textarea:hover { border-color: var(--text); }
+.field textarea[aria-invalid="true"] { border-color: var(--danger); }
+.field__count { color: var(--text); }
+.problems { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; color: var(--danger); font: 700 12px/1.5 var(--font-mono); }
+.problems li::before { content: "✕ "; }
+
 .rec { margin-left: var(--space-8); color: var(--success); font: 800 10px/1 var(--font-mono); letter-spacing: 0.12em; animation: blink 1.6s steps(1) infinite; }
 .rec::before { content: "● "; }
 
@@ -139,7 +151,7 @@ button, input, select { font: inherit; color: inherit; border-radius: var(--radi
   .view { padding-top: var(--space-32); gap: var(--space-32); }
   .readout__value { font-size: 28px; }
   .field--wide { grid-column: auto; }
-  .monitor { grid-template-columns: minmax(0, 1fr); }
+  .monitor, .split { grid-template-columns: minmax(0, 1fr); }
   .monitor__actions .btn { flex: 1; min-width: 0; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }

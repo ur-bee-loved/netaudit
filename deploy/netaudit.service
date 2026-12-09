@@ -27,8 +27,9 @@ IPAddressDeny=any
 
 # Sandbox: everything is read-only except data/. The viewer only reads the
 # database there; the write access is for the one word it writes for the
-# monitor (data/monitor.want) and for SQLite, which needs to create its -shm
-# file next to a database in WAL mode. It reads the monitor's heartbeat in
+# monitor (data/monitor.want), the host lists edited on the page
+# (data/targets.txt, data/mtr_targets.txt) and SQLite, which needs to create
+# its -shm file next to a database in WAL mode. It reads the monitor's heartbeat in
 # /run/netaudit and holds no capability: the monitor starts fping, not the page.
 UMask=0077
 ProtectSystem=strict

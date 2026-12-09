@@ -41,6 +41,34 @@
       </div>
     </section>
 
+    <section class="panel" aria-labelledby="hosts-title" id="hosts-panel" hidden>
+      <header class="panel__head">
+        <h2 class="panel__title" id="hosts-title">Hosts</h2>
+        <span class="state" id="hosts-state" data-state="idle" role="status">LOADING</span>
+      </header>
+      <div class="panel__body">
+        <p class="hint">One host per line: an IP address or a name, then an optional label. Lines starting with # are comments. fping pings every host in the first list all the time; mtr traces the route to the hosts in the second.</p>
+        <div class="hosts">
+          <label class="field">
+            <span class="field__label">fping // <span id="h-fping-file">targets.txt</span> <span class="field__count" id="h-fping-count"></span></span>
+            <textarea id="h-fping" rows="10" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" maxlength="16384"></textarea>
+          </label>
+          <label class="field">
+            <span class="field__label">mtr // <span id="h-mtr-file">mtr_targets.txt</span> <span class="field__count" id="h-mtr-count"></span></span>
+            <textarea id="h-mtr" rows="10" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" maxlength="16384"></textarea>
+          </label>
+        </div>
+        <ul class="problems" id="hosts-problems" hidden></ul>
+        <div class="split">
+          <p class="monitor__line" id="hosts-line"></p>
+          <div class="monitor__actions">
+            <button class="btn" type="button" id="hosts-revert">Reload</button>
+            <button class="btn btn--primary" type="button" id="hosts-save" disabled>Save hosts</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="panel" aria-labelledby="audits-title">
       <header class="panel__head">
         <h2 class="panel__title" id="audits-title">Audits</h2>
