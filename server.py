@@ -6,8 +6,8 @@ Standard library only. It never writes to the database: every request opens
 its own read-only connection, runs one of the reports in sql/ with bound
 parameters, and closes it. There is no way to send SQL from the page. What it
 writes is the word in monitor.want that the supervisor ("netaudit supervise")
-acts on, and the two host lists (targets.txt, mtr_targets.txt), only after
-every host in them is checked to be an IP address or a host name.
+acts on, and the three host lists (targets.txt, mtr_targets.txt, ports.txt),
+only after every host in them is checked to be an IP address or a host name.
 
 All URLs are relative, so it works at / and under a path prefix behind a
 reverse proxy (the Pi hub serves it at /netaudit/). Under systemd
@@ -16,6 +16,7 @@ stops cleanly on SIGTERM.
 """
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import mimetypes
@@ -47,7 +48,10 @@ NUMBER = re.compile(r"-?\d{1,9}(\.\d{1,6})?")
 NUMERIC_PARAMS = ("spike_ms", "min_share")
 MAX_POST = 1024
 HOSTS_POST = 2 * na.MAX_HOSTS_TEXT + 1024
-HOST_LISTS = {"fping": ("targets.txt", "NW_TARGETS"), "mtr": ("mtr_targets.txt", "NW_MTR_TARGETS")}
+HOST_LISTS = {"fping": ("targets.txt", "NW_TARGETS"), "mtr": ("mtr_targets.txt", "NW_MTR_TARGETS"),
+              "ports": ("ports.txt", "NW_PORTS")}
+BOARD_MINUTES = 60
+LIVE_S = 180
 
 CSP = ("default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; "
        "style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
@@ -152,6 +156,10 @@ def audit_of(conn, value):
     return int(value)
 
 
+def tables(conn):
+    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
 def short_source(source):
     """Imports store the absolute path they came from; the page shows only its last part."""
     if source and "/" in source:
@@ -180,12 +188,14 @@ def api_status(db, query, default_tz):
         n, last = conn.execute("SELECT count(*), max(auditId) FROM Audits").fetchone()
         hosts = conn.execute("SELECT count(DISTINCT host) FROM RedeAudit").fetchone()[0]
         latest = conn.execute("SELECT max(dateTime) FROM RedeAudit").fetchone()[0]
+        ports = (conn.execute("SELECT count(DISTINCT target) FROM PortAudit").fetchone()[0]
+                 if "PortAudit" in tables(conn) else 0)
     except sqlite3.Error as exc:
         return {**body, "database": "error", "error": str(exc)}
     finally:
         conn.close()
     tz = tz_of(query, default_tz)
-    return {**body, "database": "ok", "audits": n, "latest_audit": last, "hosts": hosts,
+    return {**body, "database": "ok", "audits": n, "latest_audit": last, "hosts": hosts, "ports": ports,
             "last_sample": show_time(latest, tz)}
 
 
@@ -193,21 +203,24 @@ def api_audits(db, query, default_tz):
     tz = tz_of(query, default_tz)
     conn = connect(db)
     try:
+        ports = ("(SELECT count(*) FROM PortAudit p WHERE p.auditId = a.auditId)"
+                 if "PortAudit" in tables(conn) else "0")
         rows = conn.execute(
             "SELECT a.auditId, a.auditDate, a.source, a.folder, "
             "(SELECT count(*) FROM RedeAudit r WHERE r.auditId = a.auditId), "
             "(SELECT count(DISTINCT host) FROM RedeAudit r WHERE r.auditId = a.auditId), "
             "(SELECT min(dateTime) FROM RedeAudit r WHERE r.auditId = a.auditId), "
             "(SELECT max(dateTime) FROM RedeAudit r WHERE r.auditId = a.auditId), "
-            "(SELECT count(*) FROM MtrAudit m WHERE m.auditId = a.auditId) "
-            "FROM Audits a ORDER BY a.auditId DESC").fetchall()
+            "(SELECT count(*) FROM MtrAudit m WHERE m.auditId = a.auditId), "
+            f"{ports} FROM Audits a ORDER BY a.auditId DESC").fetchall()
     except sqlite3.Error as exc:
         raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot list audits: {exc}") from None
     finally:
         conn.close()
     audits = [{"id": r[0], "created": show_time(r[1], tz), "source": short_source(r[2]),
                "folder": Path(r[3]).name if r[3] else "", "rows": r[4], "hosts": r[5],
-               "first": show_time(r[6], tz), "last": show_time(r[7], tz), "mtr_rows": r[8]} for r in rows]
+               "first": show_time(r[6], tz), "last": show_time(r[7], tz), "mtr_rows": r[8], "port_rows": r[9]}
+              for r in rows]
     return {"tz": tz, "tz_label": na.tz_label(tz), "audits": audits}
 
 
@@ -215,9 +228,10 @@ def api_hosts(db, query, default_tz):
     conn = connect(db)
     try:
         audit = audit_of(conn, query.get("audit"))
+        ports = " UNION SELECT target FROM PortAudit WHERE (:a IS NULL OR auditId = :a)" if "PortAudit" in tables(conn) else ""
         hosts = [r[0] for r in conn.execute(
             "SELECT host FROM RedeAudit WHERE (:a IS NULL OR auditId = :a) UNION "
-            "SELECT target FROM MtrAudit WHERE (:a IS NULL OR auditId = :a) ORDER BY 1", {"a": audit})]
+            f"SELECT target FROM MtrAudit WHERE (:a IS NULL OR auditId = :a){ports} ORDER BY 1", {"a": audit})]
     finally:
         conn.close()
     return {"hosts": hosts}
@@ -259,6 +273,9 @@ def api_report(db, query, default_tz):
         if "interrupted" in str(exc):
             raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE,
                            f"the report took more than {QUERY_SECONDS} s; narrow it to one audit, host or period") from None
+        if "no such table: PortAudit" in str(exc):
+            raise ApiError(HTTPStatus.NOT_FOUND, "no port checks in this database yet: they start with the "
+                                                 "first audit recorded with a ports.txt") from None
         raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"{name}.sql: {exc}") from None
     except sqlite3.Error as exc:
         raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"{name}.sql: {exc}") from None
@@ -282,6 +299,111 @@ def api_report(db, query, default_tz):
             "columns": columns, "rows": out_rows, "truncated": truncated, "max_rows": MAX_ROWS}
 
 
+# ---------------------------------------------------------------- board
+
+SEVERITY = {"none": 0, "ok": 1, "warn": 2, "down": 3}
+
+
+def ping_state(loss):
+    if loss is None:
+        return "none"
+    return "ok" if loss == 0 else "down" if loss >= 100 else "warn"
+
+
+def port_state(result):
+    return {"up": "ok", "error": "warn"}.get(result, "down")
+
+
+def list_labels(control):
+    """Labels written after the hosts in the current lists, by host and by port target."""
+    if control is None:
+        return {}, {}
+    files = host_files(control[0])
+    texts = {}
+    for key in ("fping", "ports"):
+        try:
+            texts[key] = files[key].read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            texts[key] = ""
+    hosts = {h: label for h, label in na.entries_in(texts["fping"])}
+    ports = {}
+    for token, label in na.entries_in(texts["ports"]):
+        try:
+            ports[na.port_target(*na.parse_port_target(token))] = label
+        except ValueError:
+            pass
+    return hosts, ports
+
+
+def board_target(samples, end, tz, minutes):
+    """samples: [(time_utc, state, value, note)] oldest first. One cell per minute ending at end,
+    the worst state of the minute; None where nothing was recorded."""
+    cells = [None] * minutes
+    for t, state, value, note in samples:
+        age = (end - na.parse_datetime(t)).total_seconds()
+        i = minutes - 1 - int(age // 60)
+        if 0 <= i < minutes and (cells[i] is None or SEVERITY[state] > SEVERITY[cells[i][0]]):
+            cells[i] = [state, value, show_time(t, tz), note]
+    seen = [c for c in cells if c]
+    last = samples[-1] if samples else None
+    return {"state": last[1] if last else "none", "value": last[2] if last else None,
+            "note": last[3] if last else "", "time": show_time(last[0], tz) if last else None,
+            "up_pct": round(100 * sum(c[0] == "ok" for c in seen) / len(seen), 1) if seen else None,
+            "cells": cells}
+
+
+def api_board(db, query, default_tz, control=None):
+    """The last BOARD_MINUTES of one audit (default the latest), per fping host and per port check."""
+    tz = tz_of(query, default_tz)
+    conn = connect(db)
+    try:
+        audit = audit_of(conn, query.get("audit") or "latest")
+        has_ports = "PortAudit" in tables(conn)
+        ends = [conn.execute("SELECT max(dateTime) FROM RedeAudit WHERE auditId = ?", (audit,)).fetchone()[0]]
+        if has_ports:
+            ends.append(conn.execute("SELECT max(dateTime) FROM PortAudit WHERE auditId = ?", (audit,)).fetchone()[0])
+        end_text = max((e for e in ends if e), default=None)
+        if end_text is None:
+            return {"audit": audit, "tz_label": na.tz_label(tz), "minutes": BOARD_MINUTES, "end": None,
+                    "live": False, "ping": [], "ports": []}
+        end = na.parse_datetime(end_text)
+        since = (end - dt.timedelta(minutes=BOARD_MINUTES)).strftime(na.UTC_FMT)
+        ping_rows = conn.execute(
+            "SELECT host, dateTime, loss_pct, avg_ms FROM RedeAudit WHERE auditId = ? AND dateTime > ? "
+            "ORDER BY dateTime, id", (audit, since)).fetchall()
+        port_rows = conn.execute(
+            "SELECT target, dateTime, result, connect_ms, detail, probe FROM PortAudit "
+            "WHERE auditId = ? AND dateTime > ? ORDER BY dateTime, id", (audit, since)).fetchall() if has_ports else []
+    except sqlite3.Error as exc:
+        raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"cannot read the board: {exc}") from None
+    finally:
+        conn.close()
+
+    host_labels, port_labels = list_labels(control)
+    pings, ports, probes = {}, {}, {}
+    for host, t, loss, avg in ping_rows:
+        state = ping_state(loss)
+        note = "" if loss is None else f"{loss:g}% loss"
+        pings.setdefault(host, []).append((t, state, None if avg is None else round(avg, 2), note))
+    for target, t, result, connect_ms, detail, probe in port_rows:
+        note = result if not detail else f"{result}: {detail}"
+        ports.setdefault(target, []).append((t, port_state(result), connect_ms if result == "up" else None, note))
+        probes[target] = probe
+
+    def ordered(found, labels):
+        return [k for k in labels if k in found] + sorted(k for k in found if k not in labels)
+
+    return {
+        "audit": audit, "tz_label": na.tz_label(tz), "minutes": BOARD_MINUTES,
+        "end": show_time(end_text, tz),
+        "live": (na.now_utc() - end).total_seconds() <= LIVE_S,
+        "ping": [{"id": h, "label": host_labels.get(h, ""), "probe": "ping",
+                  **board_target(pings[h], end, tz, BOARD_MINUTES)} for h in ordered(pings, host_labels)],
+        "ports": [{"id": t, "label": port_labels.get(t, ""), "probe": probes[t],
+                   **board_target(ports[t], end, tz, BOARD_MINUTES)} for t in ordered(ports, port_labels)],
+    }
+
+
 ROUTES = {
     "/api/status": api_status,
     "/api/audits": api_audits,
@@ -301,6 +423,7 @@ def monitor_view(control, tz):
     st = na.read_monitor_status(run_dir)
     return {"state": st["state"], "want": na.read_want(home), "available": st["state"] != "offline",
             "audit": st.get("audit"), "since": show_time(st.get("since_utc"), tz), "hosts": st.get("hosts"),
+            "ports": st.get("ports", 0),
             "message": st.get("message") or ""}
 
 
@@ -371,7 +494,8 @@ def save_hosts(control, body):
         if text and not text.endswith("\n"):
             text += "\n"
         texts[key] = text
-        problems += [{"list": key, "line": n, "message": msg} for n, msg in na.check_hosts(text, required=key == "fping")]
+        problems += [{"list": key, "line": n, "message": msg}
+                     for n, msg in na.check_hosts(text, required=key == "fping", ports=key == "ports")]
     base = body.get("base")
     if not isinstance(base, dict):
         raise ApiError(HTTPStatus.BAD_REQUEST, "base must hold the versions the page loaded")
@@ -441,7 +565,8 @@ def make_handler(db, web_dir, default_tz="br", quiet=False, control=None):
             parts = urllib.parse.urlsplit(self.path)
             query = {k: v[-1].strip() for k, v in urllib.parse.parse_qs(parts.query).items()}
             local = {"/api/monitor": lambda: monitor_view(control, tz_of(query, default_tz)),
-                     "/api/targets": lambda: hosts_view(control)}.get(parts.path)
+                     "/api/targets": lambda: hosts_view(control),
+                     "/api/board": lambda: api_board(db, query, default_tz, control)}.get(parts.path)
             if local is not None:
                 try:
                     return self.send_json(HTTPStatus.OK, local(), head)

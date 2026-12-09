@@ -47,7 +47,7 @@
         <span class="state" id="hosts-state" data-state="idle" role="status">LOADING</span>
       </header>
       <div class="panel__body">
-        <p class="hint">One host per line: an IP address or a name, then an optional label. Lines starting with # are comments. fping pings every host in the first list all the time; mtr traces the route to the hosts in the second.</p>
+        <p class="hint">One host per line: an IP address or a name, then an optional label. Lines starting with # are comments. fping pings every host in the first list all the time; mtr traces the route to the hosts in the second. The third list checks ports every minute: host:port or host:port/probe, where the probe is tcp (connect only), ssh (reads the banner), tls (handshake), http (GET /) or https; without one, 22 is ssh, 80 and 8080 http, 443 https, 8883 tls, the rest tcp.</p>
         <div class="hosts">
           <label class="field">
             <span class="field__label">fping // <span id="h-fping-file">targets.txt</span> <span class="field__count" id="h-fping-count"></span></span>
@@ -56,6 +56,10 @@
           <label class="field">
             <span class="field__label">mtr // <span id="h-mtr-file">mtr_targets.txt</span> <span class="field__count" id="h-mtr-count"></span></span>
             <textarea id="h-mtr" rows="10" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" maxlength="16384"></textarea>
+          </label>
+          <label class="field">
+            <span class="field__label">ports // <span id="h-ports-file">ports.txt</span> <span class="field__count" id="h-ports-count"></span></span>
+            <textarea id="h-ports" rows="10" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" maxlength="16384" placeholder="192.168.1.10:22        pi ssh&#10;192.168.1.10:8883      mqtt (tls)&#10;192.168.1.10:8080      web ui&#10;example.com:443/https  site"></textarea>
           </label>
         </div>
         <ul class="problems" id="hosts-problems" hidden></ul>
@@ -66,6 +70,26 @@
             <button class="btn btn--primary" type="button" id="hosts-save" disabled>Save hosts</button>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="board-title" id="board-panel" hidden>
+      <header class="panel__head">
+        <h2 class="panel__title" id="board-title">Last 60 minutes</h2>
+        <span class="panel__meta" id="board-meta"></span>
+      </header>
+      <div class="panel__body">
+        <ul class="legend" aria-label="Legend">
+          <li><span class="cell" data-s="ok"></span><span class="state" data-state="ok">up</span></li>
+          <li><span class="cell" data-s="warn"></span><span class="state" data-state="warn">loss or error</span></li>
+          <li><span class="cell" data-s="down"></span><span class="state" data-state="error">down</span></li>
+          <li><span class="cell" data-s="none"></span><span class="state" data-state="idle">no data</span></li>
+        </ul>
+        <p class="hint">One mark per minute, newest on the right; the taller the mark, the worse the minute. Point at a strip, or focus it and use the arrow keys, for that minute's figures. The line above each strip is the latency: ping average, or the TCP connect time of a port.</p>
+        <h3 class="group-title" id="board-ping-title">Ping</h3>
+        <div class="board" id="board-ping" aria-labelledby="board-ping-title"></div>
+        <h3 class="group-title" id="board-ports-title">Ports</h3>
+        <div class="board" id="board-ports" aria-labelledby="board-ports-title"></div>
       </div>
     </section>
 
@@ -127,6 +151,7 @@
         </form>
         <p class="hint" id="report-desc"></p>
         <div class="result-meta" id="result-meta"></div>
+        <figure class="chart" id="result-chart" hidden></figure>
         <div class="scroll" id="result"></div>
       </div>
     </section>
@@ -134,6 +159,7 @@
     <noscript><p class="notice">This page reads the database with a script. Without it, use the command line: netaudit report.</p></noscript>
   </main>
 
+  <div class="tip" id="tip" role="tooltip" hidden></div>
   <footer class="foot" id="foot"></footer>
 </body>
 </html>

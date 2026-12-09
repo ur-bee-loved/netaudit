@@ -42,3 +42,44 @@ test('host counts follow netaudit: first word of each line that is not a comment
   assert.deepEqual(hostsIn('# lan\r\n192.168.1.1  gateway\n\n  # off\n8.8.8.8\tdns\n'), ['192.168.1.1', '8.8.8.8']);
   assert.deepEqual(hostsIn(''), []);
 });
+
+import { niceTicks, sparkPath, stripSummary, timeValue, wordOf } from '../js/netaudit.js';
+
+test('port report columns carry signals', () => {
+  assert.equal(signalOf(num('up_pct'), 100), null);
+  assert.equal(signalOf(num('up_pct'), 97.2), 'warn');
+  assert.equal(signalOf(num('up_pct'), 0), 'down');
+  assert.equal(signalOf(num('timeouts'), 2), 'warn');
+  assert.equal(signalOf({ name: 'result', kind: 'text' }, 'refused'), 'down');
+  assert.equal(signalOf({ name: 'result', kind: 'text' }, 'error'), 'warn');
+  assert.equal(signalOf({ name: 'result', kind: 'text' }, 'up'), null);
+});
+
+test('a tile names how a port check ended, a ping host by its state', () => {
+  assert.equal(wordOf({ probe: 'ping', note: '100% loss' }, 'down'), 'DOWN');
+  assert.equal(wordOf({ probe: 'http', note: 'refused: connection refused' }, 'down'), 'REFUSED');
+  assert.equal(wordOf({ probe: 'tls', note: 'timeout: no answer in 5 s' }, 'down'), 'TIMEOUT');
+  assert.equal(wordOf({ probe: 'http', note: 'up: HTTP 200' }, 'ok'), 'UP');
+});
+
+test('strip summary counts every minute', () => {
+  assert.equal(stripSummary([['ok'], ['ok'], ['warn'], null, ['down']]), '2 up, 1 with loss or errors, 1 down, 1 without data');
+});
+
+test('sparkline breaks where a minute has no value', () => {
+  assert.equal(sparkPath([1, 2, null, 2], 40, 10, 0), 'M5.0 10.0L15.0 0.0M35.0 0.0');
+  assert.equal(sparkPath([null, null], 40, 10), '');
+  assert.equal(sparkPath([3, 3], 40, 10), 'M10.0 5.0L30.0 5.0');
+});
+
+test('shown times in either zone become comparable numbers', () => {
+  assert.equal(timeValue('09/12/2026 20:22:45') - timeValue('09/12/2026 20:21:45'), 60000);
+  assert.equal(timeValue('2026-12-09T23:22:45Z'), Date.UTC(2026, 11, 9, 23, 22, 45));
+  assert.equal(timeValue('soon'), null);
+});
+
+test('y ticks are round and reach the maximum', () => {
+  assert.deepEqual(niceTicks(28.4), [0, 10, 20, 30]);
+  assert.deepEqual(niceTicks(1.5), [0, 0.5, 1, 1.5]);
+  assert.deepEqual(niceTicks(0), [0]);
+});

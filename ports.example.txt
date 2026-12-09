@@ -1,0 +1,8 @@
+# port checks, every minute: host:port or host:port/probe, then an optional label
+# probes: tcp (connect only), ssh (reads the banner, never logs in),
+#         tls (handshake, certificate not verified), http (GET /, 5xx is an error), https
+# without a probe: 22 ssh, 80 and 8080 http, 443 and 8443 https, 8883 tls, the rest tcp
+# 192.168.1.10:22        pi ssh
+# 192.168.1.10:8883      mqtt broker
+# 192.168.1.10:8080      web ui
+# example.com:443        public site

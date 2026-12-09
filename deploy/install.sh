@@ -116,6 +116,7 @@ install_monitor() {
     group=$(stat -c %G -- "$APP_DIR")
     new=$(copy_example targets.txt "$user")
     copy_example mtr_targets.txt "$user" >/dev/null
+    copy_example ports.txt "$user" >/dev/null
 
     # Before this version the unit ran "netaudit run" itself, so it recorded
     # whenever it was up. If it is recording now, tell the supervisor to keep
