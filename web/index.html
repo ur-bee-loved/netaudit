@@ -18,7 +18,7 @@
       <div class="brand">
         <div class="prompt" aria-hidden="true"><span class="prompt__mark">&gt;_</span><span>NETWORK AUDIT</span></div>
         <h1 class="slab">netaudit</h1>
-        <div class="brand__sub"><span>fping + mtr</span><span>read-only</span><span id="hub-link"><a class="hub-link" href="../">&#9664; Hub</a></span></div>
+        <div class="brand__sub"><span>fping + mtr</span><span>LAN only</span><span id="hub-link"><a class="hub-link" href="../">&#9664; Hub</a></span></div>
       </div>
       <div class="readouts" id="readouts" aria-label="Totals"></div>
     </div>
@@ -26,6 +26,20 @@
 
   <main class="view">
     <p class="notice notice--fault" id="fault" role="alert" hidden></p>
+
+    <section class="panel" aria-labelledby="monitor-title">
+      <header class="panel__head">
+        <h2 class="panel__title" id="monitor-title">Monitor</h2>
+        <span class="state" id="monitor-state" data-state="idle" role="status">CHECKING</span>
+      </header>
+      <div class="panel__body monitor">
+        <p class="monitor__line" id="monitor-line">Asking the monitor&hellip;</p>
+        <div class="monitor__actions" id="monitor-actions" hidden>
+          <button class="btn btn--primary" type="button" id="mon-start">Start audit</button>
+          <button class="btn btn--danger" type="button" id="mon-stop">Stop audit</button>
+        </div>
+      </div>
+    </section>
 
     <section class="panel" aria-labelledby="audits-title">
       <header class="panel__head">

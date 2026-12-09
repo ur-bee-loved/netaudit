@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { signalOf, toCsv } from '../js/netaudit.js';
+import { monitorShown, signalOf, toCsv } from '../js/netaudit.js';
 
 const num = (name) => ({ name, kind: 'number' });
 
@@ -28,4 +28,12 @@ test('CSV names time columns after the zone and quotes when needed', () => {
   };
   assert.equal(toCsv(data), 'host,start_br,n\r\n"a,b",05/10/2026 18:00:00,1\r\n"say ""hi""",,2.5\r\n');
   assert.ok(toCsv({ ...data, tz: 'utc' }).startsWith('host,start_utc,n'));
+});
+
+test('the page shows the click before the supervisor answers', () => {
+  assert.equal(monitorShown({ state: 'recording', want: 'stop' }), 'stopping');
+  assert.equal(monitorShown({ state: 'stopped', want: 'run' }), 'starting');
+  assert.equal(monitorShown({ state: 'recording', want: 'run' }), 'recording');
+  assert.equal(monitorShown({ state: 'error', want: 'run' }), 'error');
+  assert.equal(monitorShown({ state: 'something new', want: 'stop' }), 'offline');
 });

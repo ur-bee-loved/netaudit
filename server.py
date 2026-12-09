@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""netaudit web viewer: the audits and SQL reports of a netaudit database, read-only.
+"""netaudit web viewer: the audits and SQL reports of a netaudit database, read-only,
+plus start and stop of the supervised monitor.
 
 Standard library only. It never writes to the database: every request opens
 its own read-only connection, runs one of the reports in sql/ with bound
-parameters, and closes it. There is no way to send SQL from the page.
+parameters, and closes it. There is no way to send SQL from the page. The one
+thing it writes is the word in monitor.want that the supervisor
+("netaudit supervise") acts on.
 
 All URLs are relative, so it works at / and under a path prefix behind a
 reverse proxy (the Pi hub serves it at /netaudit/). Under systemd
@@ -38,6 +41,7 @@ QUERY_SECONDS = 15
 REPORT_NAME = re.compile(r"[a-z0-9_]{1,64}")
 NUMBER = re.compile(r"-?\d{1,9}(\.\d{1,6})?")
 NUMERIC_PARAMS = ("spike_ms", "min_share")
+MAX_POST = 1024
 
 CSP = ("default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; "
        "style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
@@ -277,9 +281,36 @@ ROUTES = {
 }
 
 
+# ---------------------------------------------------------------- monitor
+
+def monitor_view(control, tz):
+    """What the page shows about the supervised monitor; control is (home, run_dir) or None."""
+    if control is None:
+        return {"state": "offline", "want": "stop", "available": False}
+    home, run_dir = control
+    st = na.read_monitor_status(run_dir)
+    return {"state": st["state"], "want": na.read_want(home), "available": st["state"] != "offline",
+            "audit": st.get("audit"), "since": show_time(st.get("since_utc"), tz), "hosts": st.get("hosts"),
+            "message": st.get("message") or ""}
+
+
+def same_origin(headers):
+    """Refuse requests that another site makes the browser send. The JSON content type the
+    POST requires also makes a cross-site browser ask first, which this server never allows."""
+    site = headers.get("Sec-Fetch-Site")
+    if site and site != "same-origin":
+        return False
+    origin = headers.get("Origin")
+    if not origin:
+        return True
+    # Names only: nginx forwards Host without the port ($host) while Origin keeps it.
+    host = urllib.parse.urlsplit("//" + headers.get("Host", "")).hostname
+    return urllib.parse.urlsplit(origin).hostname == host
+
+
 # ---------------------------------------------------------------- http
 
-def make_handler(db, web_dir, default_tz="br", quiet=False):
+def make_handler(db, web_dir, default_tz="br", quiet=False, control=None):
     web_root = Path(web_dir).resolve()
 
     class Handler(BaseHTTPRequestHandler):
@@ -310,12 +341,17 @@ def make_handler(db, web_dir, default_tz="br", quiet=False):
 
         def do_GET(self, head=False):
             parts = urllib.parse.urlsplit(self.path)
+            query = {k: v[-1].strip() for k, v in urllib.parse.parse_qs(parts.query).items()}
+            if parts.path == "/api/monitor":
+                try:
+                    return self.send_json(HTTPStatus.OK, monitor_view(control, tz_of(query, default_tz)), head)
+                except ApiError as exc:
+                    return self.send_json(exc.status, {"error": str(exc)}, head)
             route = ROUTES.get(parts.path)
             if route is None:
                 if parts.path.startswith("/api/"):
                     return self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"}, head)
                 return self.serve_static(parts.path, head)
-            query = {k: v[-1].strip() for k, v in urllib.parse.parse_qs(parts.query).items()}
             try:
                 return self.send_json(HTTPStatus.OK, route(db, query, default_tz), head)
             except ApiError as exc:
@@ -330,7 +366,37 @@ def make_handler(db, web_dir, default_tz="br", quiet=False):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        do_POST = do_PUT = do_PATCH = do_DELETE = refuse
+        do_PUT = do_PATCH = do_DELETE = refuse
+
+        def do_POST(self):
+            """POST api/monitor {"action": "start" | "stop"}: the only request that changes anything,
+            and it only asks the supervisor; the database stays read-only here."""
+            if urllib.parse.urlsplit(self.path).path != "/api/monitor":
+                return self.refuse()
+            if not same_origin(self.headers):
+                return self.send_json(HTTPStatus.FORBIDDEN, {"error": "cross-site request refused"})
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self.send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "send application/json"})
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 < length <= MAX_POST:
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"error": f"body must be 1 to {MAX_POST} bytes"})
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON"})
+            action = body.get("action") if isinstance(body, dict) else None
+            if action not in ("start", "stop"):
+                return self.send_json(HTTPStatus.BAD_REQUEST, {"error": "action must be start or stop"})
+            if not monitor_view(control, default_tz)["available"]:
+                return self.send_json(HTTPStatus.CONFLICT, {"error": "the monitor service is not running on this machine"})
+            try:
+                na.set_want(control[0], "run" if action == "start" else "stop")
+            except OSError as exc:
+                return self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"cannot ask the monitor: {exc}"})
+            self.send_json(HTTPStatus.ACCEPTED, monitor_view(control, default_tz))
 
         def serve_static(self, path, head=False):
             path = urllib.parse.unquote(path)
@@ -363,7 +429,9 @@ def build_parser():
                                 epilog="examples:\n"
                                        "  ./server.py --open                    the database in this folder\n"
                                        "  ./server.py --db data/DataAudit.db    another database\n\n"
-                                       "environment: NW_WEB_HOST NW_WEB_PORT NW_DB NW_HOME NW_TZ\n\n"
+                                       "environment: NW_WEB_HOST NW_WEB_PORT NW_DB NW_HOME NW_RUN_DIR NW_TZ\n"
+                                       "  (NW_HOME holds monitor.want and NW_RUN_DIR the monitor's heartbeat;\n"
+                                       "   without a running 'netaudit supervise' the page cannot start audits)\n\n"
                                        "exit status: 0 success, 1 error, 2 usage error, 130 interrupted")
     add_help(p)
     p.add_argument("-V", "--version", action="version", version=f"%(prog)s {na.VERSION}")
@@ -385,8 +453,10 @@ def main(argv=None):
     if args.tz not in ("utc", "br"):
         die(f"NW_TZ must be utc or br, not {args.tz!r}", 2)
     db = Path(args.db).expanduser()
+    home = Path(os.environ.get("NW_HOME", str(na.TOOL_DIR))).expanduser()
+    control = (home, na.run_dir_of(home))
     try:
-        server = ThreadingHTTPServer((args.host, args.port), make_handler(db, WEB_DIR, args.tz, args.quiet))
+        server = ThreadingHTTPServer((args.host, args.port), make_handler(db, WEB_DIR, args.tz, args.quiet, control))
     except OSError as exc:
         die(f"cannot listen on {args.host}:{args.port}: {exc.strerror or exc}")
     server.daemon_threads = True

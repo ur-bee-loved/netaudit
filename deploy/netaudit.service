@@ -14,6 +14,8 @@ User=pi
 Environment=NW_WEB_HOST=127.0.0.1
 Environment=NW_WEB_PORT=8766
 Environment=NW_DB=/home/pi/netaudit/data/DataAudit.db
+Environment=NW_HOME=/home/pi/netaudit/data
+Environment=NW_RUN_DIR=/run/netaudit
 ExecStart=/usr/bin/python3 /home/pi/netaudit/server.py --quiet
 Restart=on-failure
 RestartSec=5
@@ -23,9 +25,11 @@ RestartSec=5
 IPAddressAllow=localhost
 IPAddressDeny=any
 
-# Sandbox: everything is read-only except data/, which holds the database
-# copy. The viewer only reads it; the write access is there for SQLite, which
-# needs to create its -shm file next to a database in WAL mode.
+# Sandbox: everything is read-only except data/. The viewer only reads the
+# database there; the write access is for the one word it writes for the
+# monitor (data/monitor.want) and for SQLite, which needs to create its -shm
+# file next to a database in WAL mode. It reads the monitor's heartbeat in
+# /run/netaudit and holds no capability: the monitor starts fping, not the page.
 UMask=0077
 ProtectSystem=strict
 ProtectHome=read-only

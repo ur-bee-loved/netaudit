@@ -1,9 +1,11 @@
-# netaudit's monitor (fping + mtr) as a service: "netaudit run" from boot,
-# writing into data/, where the viewer (netaudit.service) reads it.
+# netaudit's monitor (fping + mtr) as a service. It runs "netaudit supervise",
+# which starts "netaudit run" (a new audit) when data/monitor.want says run and
+# stops it when it says stop. The web page's Start and Stop buttons, or
+# "netaudit monitor start|stop", write that word. The supervisor's heartbeat is
+# /run/netaudit/monitor.json, in memory, so the SD card is not written every 2 s.
 #
 # deploy/install.sh --monitor installs this file with your user and the
 # checkout's folder filled in. Hosts: data/targets.txt and data/mtr_targets.txt.
-# Every start of the service is a new audit.
 
 [Unit]
 Description=netaudit: network monitoring with fping and mtr
@@ -14,12 +16,15 @@ After=network-online.target
 Type=simple
 User=pi
 Environment=NW_HOME=/home/pi/netaudit/data
+Environment=NW_RUN_DIR=/run/netaudit
 Environment=NW_INHIBITED=1
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/python3 /home/pi/netaudit/netaudit.py run
+ExecStart=/usr/bin/python3 /home/pi/netaudit/netaudit.py supervise
 Restart=always
-RestartSec=30
-TimeoutStopSec=30
+RestartSec=5
+TimeoutStopSec=45
+RuntimeDirectory=netaudit
+RuntimeDirectoryMode=0755
 
 # fping and mtr need raw ICMP sockets: this is the one capability the service
 # keeps. It listens on no port and serves nothing; the web page is the

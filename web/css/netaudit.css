@@ -81,6 +81,8 @@ button, input, select { font: inherit; color: inherit; border-radius: var(--radi
 .btn:hover { border-color: var(--focus); background: rgb(0 229 255 / 0.08); }
 .btn--primary { flex: 1; background: var(--accent); border-color: var(--accent); color: var(--on-accent); clip-path: polygon(0 0, calc(100% - var(--notch-m)) 0, 100% var(--notch-m), 100% 100%, 0 100%); }
 .btn--primary:hover { background: var(--hotwire-bright); border-color: var(--hotwire-bright); }
+.btn--danger { border-color: var(--danger); color: var(--danger); }
+.btn--danger:hover { border-color: var(--danger); background: var(--danger); color: var(--on-accent); }
 .btn:disabled { border-color: var(--divider); background: transparent; color: var(--text-muted); cursor: not-allowed; clip-path: none; }
 
 .hint { margin: 0; color: var(--text); font-size: 14px; }
@@ -88,6 +90,17 @@ button, input, select { font: inherit; color: inherit; border-radius: var(--radi
 .result-meta { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-16); color: var(--text-muted); font: 700 11px/1.3 var(--font-mono); letter-spacing: 0.14em; text-transform: uppercase; }
 .result-meta .warn { color: var(--warning); }
 .result-meta .warn::before { content: "◆ "; }
+
+/* ---------- monitor ---------- */
+
+.monitor { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.monitor__line { margin: 0; color: var(--text); font: 700 13px/1.5 var(--font-mono); letter-spacing: 0.04em; }
+.monitor__line strong { color: var(--text-strong); }
+.monitor__line .fault { color: var(--danger); }
+.monitor__actions { display: flex; gap: var(--space-8); }
+.monitor__actions .btn--primary { flex: none; min-width: 180px; }
+.rec { margin-left: var(--space-8); color: var(--success); font: 800 10px/1 var(--font-mono); letter-spacing: 0.12em; animation: blink 1.6s steps(1) infinite; }
+.rec::before { content: "● "; }
 
 /* ---------- tables ---------- */
 
@@ -126,5 +139,7 @@ button, input, select { font: inherit; color: inherit; border-radius: var(--radi
   .view { padding-top: var(--space-32); gap: var(--space-32); }
   .readout__value { font-size: 28px; }
   .field--wide { grid-column: auto; }
+  .monitor { grid-template-columns: minmax(0, 1fr); }
+  .monitor__actions .btn { flex: 1; min-width: 0; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
