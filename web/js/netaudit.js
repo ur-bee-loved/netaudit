@@ -19,6 +19,9 @@ const ui = {
   busy: false,
   hosts: null,
   busyHosts: false,
+  board: null,
+  focus: '',
+  portmap: null,
 };
 
 const LISTS = ['fping', 'mtr', 'ports'];
@@ -114,7 +117,9 @@ export function signalOf(column, value) {
 function cell(column, value) {
   const cls = [column.kind === 'number' ? 'num' : '', column.kind === 'time' ? 'time' : '', value == null || value === '' ? 'dim' : '']
     .filter(Boolean).join(' ');
-  return el('td', { class: cls || null, 'data-signal': signalOf(column, value) }, value == null || value === '' ? '—' : String(value));
+  const places = ['host', 'target'].includes(column.name) && value ? placesOf(hostOf(String(value))) : [];
+  return el('td', { class: cls || null, 'data-signal': signalOf(column, value) }, value == null || value === '' ? '—' : String(value),
+    places.length ? el('span', { class: 'where' }, places.map((p) => p.what || p.where).join(' + ')) : null);
 }
 
 function table(columns, rows) {
@@ -206,7 +211,10 @@ async function loadAudits() {
 async function loadHosts() {
   try {
     const data = await api('hosts', { audit: $('f-audit').value });
-    $('host-list').replaceChildren(...data.hosts.map((h) => el('option', { value: h })));
+    $('host-list').replaceChildren(...data.hosts.map((h) => {
+      const places = placesOf(h);
+      return el('option', { value: h, label: places.length ? places.map(placeText).join(' + ') : null });
+    }));
   } catch {
     $('host-list').replaceChildren();
   }
@@ -244,11 +252,17 @@ function formParams() {
 
 function saveHash(params) {
   const keep = Object.entries(params).filter(([k, v]) => v && k !== 'tz');
+  if (ui.focus) keep.unshift(['focus', ui.focus]);
   history.replaceState(null, '', `#${new URLSearchParams(keep)}`);
 }
 
 function readHash() {
   const params = new URLSearchParams(location.hash.slice(1));
+  ui.focus = focusOf(location.hash);
+  if (ui.focus) {
+    if (!params.get('name') && ui.reports.some((r) => r.name === 'host_timeline')) $('f-report').value = 'host_timeline';
+    if (!params.has('host')) $('f-host').value = ui.focus;
+  }
   if (params.get('name') && ui.reports.some((r) => r.name === params.get('name'))) $('f-report').value = params.get('name');
   if (params.get('audit')) fillAuditSelect(params.get('audit'));
   for (const [key, id] of [['host', 'f-host'], ['since', 'f-since'], ['until', 'f-until'], ['spike_ms', 'f-spike'], ['min_share', 'f-share']]) {
@@ -530,12 +544,14 @@ function tile(target, board) {
   });
   const spark = el('div', { class: 'spark' });
   spark.cells = cells;
+  const places = placesOf(hostOf(target.id));
   return el('article', { class: 'tile', 'data-state': STATUS[state].css },
     el('div', { class: 'tile__head' },
       el('span', { class: 'state', 'data-state': STATUS[state].css }, wordOf(target, state)),
       el('span', { class: 'tile__value' }, fmtMs(target.value))),
     el('h4', { class: 'tile__name' }, target.label || target.id),
     el('p', { class: 'tile__id' }, target.label ? `${target.id} // ${target.probe}` : target.probe),
+    places.length ? el('p', { class: 'tile__where' }, ...places.map((p) => el('span', {}, placeText(p)))) : null,
     spark, strip,
     el('div', { class: 'tile__axis', 'aria-hidden': 'true' },
       el('span', {}, `-${board.minutes} min`), el('span', {}, board.live ? 'now' : 'end')),
@@ -545,14 +561,18 @@ function tile(target, board) {
 }
 
 function renderBoard(board) {
-  const any = board.ping.length + board.ports.length > 0;
+  ui.board = board;
+  renderFocus();
+  const shown = {};
+  for (const key of ['ping', 'ports']) shown[key] = board[key].filter((t) => !ui.focus || hostOf(t.id) === ui.focus);
+  const any = shown.ping.length + shown.ports.length > 0;
   $('board-panel').hidden = !any;
   if (!any) return;
-  $('board-meta').textContent = `audit #${board.audit} // ${board.live ? 'live' : `ended ${board.end}`} // times in ${board.tz_label}`;
+  $('board-meta').textContent = `audit #${board.audit} // ${board.live ? 'live' : `ended ${board.end}`} // times in ${board.tz_label}${ui.focus ? ` // ${ui.focus} only` : ''}`;
   for (const key of ['ping', 'ports']) {
-    $(`board-${key}`).replaceChildren(...board[key].map((t) => tile(t, board)));
-    $(`board-${key}`).hidden = !board[key].length;
-    $(`board-${key}-title`).hidden = !board[key].length;
+    $(`board-${key}`).replaceChildren(...shown[key].map((t) => tile(t, board)));
+    $(`board-${key}`).hidden = !shown[key].length;
+    $(`board-${key}-title`).hidden = !shown[key].length;
   }
   document.querySelectorAll('#board-panel .spark').forEach(drawSpark);
 }
@@ -567,6 +587,131 @@ async function loadBoard() {
   } finally {
     panel.removeAttribute('aria-busy');
   }
+}
+
+// ---------------------------------------------------------------- portmap
+
+// Behind the hub, portmap is at ../portmap/ on the same host. Its data says
+// which switch port each IP is plugged into; an IP found on two ports keeps both.
+
+export function onHub(path) {
+  return path.replace(/[^/]*$/, '') !== '/';
+}
+
+export function portmapIndex(doc) {
+  const index = new Map();
+  for (const device of Array.isArray(doc?.devices) ? doc.devices : []) {
+    for (const [n, port] of Object.entries(device?.port_data ?? {})) {
+      const ip = typeof port?.ip === 'string' ? port.ip.trim() : '';
+      if (!ip) continue;
+      const place = { what: port.name || port.connected || '', where: `${device.name || device.id} · ${pad(Number(n))}`, patch: port.patch || '' };
+      index.set(ip, [...(index.get(ip) ?? []), place]);
+    }
+  }
+  return index;
+}
+
+export function placeText(place) {
+  return [place.what, place.where, place.patch].filter(Boolean).join(' // ');
+}
+
+// "host:port/probe" and "[v6]:port/probe" -> host; a plain host stays as it is.
+export function hostOf(target) {
+  const m = /^\[([^\]]+)\]:\d+(\/\w+)?$/.exec(target) || /^([^:\s[\]]+):\d+(\/\w+)?$/.exec(target);
+  return m ? m[1] : target;
+}
+
+function placesOf(host) {
+  return ui.portmap?.get(host) ?? [];
+}
+
+async function loadPortmap() {
+  if (!onHub(location.pathname)) return;
+  try {
+    const res = await fetch('../portmap/api/network', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    if (res.ok) ui.portmap = portmapIndex(await res.json());
+  } catch {
+    ui.portmap = null;
+  }
+}
+
+// ---------------------------------------------------------------- focus
+
+// portmap links here with #focus=<ip>: the page then shows that host only.
+
+export function focusOf(hash) {
+  const host = (new URLSearchParams(hash.replace(/^#/, '')).get('focus') ?? '').trim();
+  return /^[A-Za-z0-9.:-]{1,253}$/.test(host) ? host : '';
+}
+
+export function withLine(text, host, label) {
+  const name = label.replace(/\s+/g, ' ').trim().slice(0, 60);
+  const line = name ? `${host}  ${name}` : host;
+  return `${text}${text && !text.endsWith('\n') ? '\n' : ''}${line}\n`;
+}
+
+function renderFocus() {
+  const host = ui.focus;
+  $('focus-panel').hidden = !host;
+  if (!host) return;
+  $('focus-host').textContent = host;
+  const places = placesOf(host);
+  $('focus-where').replaceChildren(...places.map((p) => el('li', {}, placeText(p))));
+  $('focus-where').hidden = !places.length;
+  const found = ui.board?.ping.find((t) => t.id === host);
+  const state = found && found.state in STATUS ? found.state : null;
+  if (state) setState($('focus-state'), STATUS[state].css, STATUS[state].word);
+  else setState($('focus-state'), 'idle', 'NOT ON THE BOARD');
+  const line = [];
+  if (ui.portmap && !places.length) line.push('Not in portmap.');
+  if (places.length > 1) line.push(`On ${places.length} ports in portmap.`);
+  let draft = false;
+  if (ui.hosts) {
+    const saved = hostsIn(ui.hosts.fping.text).includes(host);
+    draft = hostsIn($('h-fping').value).includes(host);
+    if (saved) line.push('In the ping list.');
+    else if (draft) line.push('Added to the ping list below; save the hosts, then stop and start the audit.');
+    else line.push('Not in the ping list.');
+    const checks = hostsIn(ui.hosts.ports.text).filter((t) => hostOf(t) === host);
+    line.push(checks.length ? `Port checks: ${checks.map((t) => t.slice(t.lastIndexOf(':') + 1)).join(', ')}.` : 'No port checks.');
+  }
+  $('focus-line').textContent = line.join(' ');
+  $('focus-add').hidden = !ui.hosts || draft;
+  $('focus-ports').hidden = !ui.reports.some((r) => r.name === 'port_timeline');
+}
+
+function setFocus(host) {
+  ui.focus = host;
+  if (ui.board) renderBoard(ui.board);
+  else renderFocus();
+  saveHash(formParams());
+}
+
+function focusReport(name, scroll = true) {
+  if (!ui.reports.some((r) => r.name === name)) return;
+  $('f-report').value = name;
+  $('f-host').value = ui.focus;
+  onReportChange();
+  runReport();
+  if (scroll) $('report-title').scrollIntoView({ block: 'start' });
+}
+
+function addToPingList() {
+  const box = $('h-fping');
+  if (!ui.focus || hostsIn(box.value).includes(ui.focus)) return;
+  box.value = withLine(box.value, ui.focus, placesOf(ui.focus)[0]?.what ?? '');
+  renderHostsState();
+  $('hosts-panel').scrollIntoView({ block: 'start' });
+  box.focus();
+}
+
+function onHashChange() {
+  const host = focusOf(location.hash);
+  if (!host || host === ui.focus) return;
+  ui.focus = host;
+  focusReport(ui.reports.some((r) => r.name === 'host_timeline') ? 'host_timeline' : $('f-report').value, false);
+  if (ui.board) renderBoard(ui.board);
+  else renderFocus();
 }
 
 // ---------------------------------------------------------------- report chart
@@ -769,6 +914,7 @@ function renderHostsState(problem) {
   $('hosts-line').replaceChildren(...line);
   $('hosts-save').disabled = ui.busyHosts || !changed;
   $('hosts-revert').disabled = ui.busyHosts;
+  if (ui.focus) renderFocus();
 }
 
 function showProblems(problems = []) {
@@ -860,7 +1006,7 @@ async function setTz(tz) {
 }
 
 async function main() {
-  if (location.pathname === '/') $('hub-link').hidden = true;
+  if (!onHub(location.pathname)) $('hub-link').hidden = true;
   setState($('report-state'), 'idle', 'IDLE');
   let ok;
   try {
@@ -871,6 +1017,8 @@ async function main() {
     fault(`The server did not answer: ${err.message}`);
     return;
   }
+  const portmapReady = loadPortmap();
+  ui.focus = focusOf(location.hash);
   setPlaceholders();
   $('mon-start').addEventListener('click', () => askMonitor('start'));
   $('mon-stop').addEventListener('click', () => askMonitor('stop'));
@@ -881,12 +1029,18 @@ async function main() {
     });
   }
   $('hosts-save').addEventListener('click', saveHosts);
+  $('focus-ping').addEventListener('click', () => focusReport('host_timeline'));
+  $('focus-ports').addEventListener('click', () => focusReport('port_timeline'));
+  $('focus-add').addEventListener('click', addToPingList);
+  $('focus-clear').addEventListener('click', () => setFocus(''));
   $('hosts-revert').addEventListener('click', revertHosts);
   window.addEventListener('beforeunload', (event) => {
     if (ui.hosts && hostsChanged()) event.preventDefault();
   });
   loadHostLists();
-  loadBoard();
+  loadBoard().then(() => portmapReady).then(() => {
+    if (ui.board) renderBoard(ui.board);
+  });
   setInterval(() => {
     if (!document.hidden) loadBoard();
   }, 60000);
@@ -925,6 +1079,11 @@ async function main() {
   await loadAudits();
   readHash();
   onReportChange();
+  renderFocus();
+  window.addEventListener('hashchange', onHashChange);
+  await portmapReady;
+  if (ui.board) renderBoard(ui.board);
+  else renderFocus();
   loadHosts();
   if (ui.audits.length) runReport();
 }

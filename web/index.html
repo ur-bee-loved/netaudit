@@ -18,7 +18,7 @@
       <div class="brand">
         <div class="prompt" aria-hidden="true"><span class="prompt__mark">&gt;_</span><span>NETWORK AUDIT</span></div>
         <h1 class="slab">netaudit</h1>
-        <div class="brand__sub"><span>fping + mtr</span><span>LAN only</span><span id="hub-link"><a class="hub-link" href="../">&#9664; Hub</a></span></div>
+        <div class="brand__sub"><span>fping + mtr + ports</span><span>LAN only</span><span id="hub-link"><a class="hub-link" href="../">&#9664; Hub</a></span></div>
       </div>
       <div class="readouts" id="readouts" aria-label="Totals"></div>
     </div>
@@ -26,6 +26,23 @@
 
   <main class="view">
     <p class="notice notice--fault" id="fault" role="alert" hidden></p>
+
+    <section class="panel" aria-labelledby="focus-title" id="focus-panel" hidden>
+      <header class="panel__head">
+        <h2 class="panel__title" id="focus-title">Host <span class="focus__host" id="focus-host"></span></h2>
+        <span class="state" id="focus-state" data-state="idle" role="status">&mdash;</span>
+      </header>
+      <div class="panel__body">
+        <ul class="focus__where" id="focus-where" aria-label="Ports in portmap" hidden></ul>
+        <p class="monitor__line" id="focus-line"></p>
+        <div class="monitor__actions focus__actions">
+          <button class="btn" type="button" id="focus-ping">Ping timeline</button>
+          <button class="btn" type="button" id="focus-ports">Port timeline</button>
+          <button class="btn" type="button" id="focus-add" hidden>Add to ping list</button>
+          <button class="btn" type="button" id="focus-clear">Show every host</button>
+        </div>
+      </div>
+    </section>
 
     <section class="panel" aria-labelledby="monitor-title">
       <header class="panel__head">

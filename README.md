@@ -292,6 +292,29 @@ anyone on the LAN can start or stop an audit or change the host lists
 makes the browser believe the Pi is its own site, is not detected. These are
 the same limits as portmap's editing.
 
+### From portmap
+
+Behind the hub, portmap's port editor has an **Audit in netaudit** button
+next to the IP. It opens this page at `#focus=<ip>`, in a tab named
+`netaudit` that later clicks reuse. A focused page:
+
+- shows a **Host** panel at the top: where portmap says the IP is plugged in
+  (every port, when the same IP is on two), its state on the board, whether
+  it is in the ping list and which port checks it has;
+- shows only that host's tiles on the board, and opens its ping timeline in
+  the report (**Port timeline** switches to its port checks);
+- offers **Add to ping list** when the IP is not in it. The button only
+  writes the line, with portmap's name as its label, into the Hosts editor;
+  nothing is saved until **Save hosts**, and the running audit keeps its
+  list until it is stopped and started.
+
+**Show every host** leaves the focus. The page also reads portmap's data
+(`../portmap/api/network`, the same request portmap's own page makes) to name
+IPs everywhere: under each board tile, under host and target cells of the
+reports, and in the host suggestions. netaudit's server is not involved and
+does not depend on portmap: served on its own (at `/`), the page asks
+nothing, and when portmap does not answer the names are simply missing.
+
 ### On the Pi hub
 
 The Pi publishes the page at `http://<pi>/netaudit/` through the hub's nginx;
