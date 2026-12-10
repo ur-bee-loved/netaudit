@@ -83,3 +83,54 @@ test('y ticks are round and reach the maximum', () => {
   assert.deepEqual(niceTicks(1.5), [0, 0.5, 1, 1.5]);
   assert.deepEqual(niceTicks(0), [0]);
 });
+
+import { focusOf, hostOf, onHub, placeText, portmapIndex, withLine } from '../js/netaudit.js';
+
+test('a port target names its host; a plain host stays as it is', () => {
+  assert.equal(hostOf('192.0.2.20:443/https'), '192.0.2.20');
+  assert.equal(hostOf('pi.lan:22'), 'pi.lan');
+  assert.equal(hostOf('[2001:db8::1]:8883/tls'), '2001:db8::1');
+  assert.equal(hostOf('2001:db8::1'), '2001:db8::1');
+  assert.equal(hostOf('192.0.2.20'), '192.0.2.20');
+});
+
+test('portmap index keeps every port an IP is on, in file order', () => {
+  const doc = {
+    devices: [
+      { id: 'core', name: 'Core switch', port_data: {
+        3: { name: 'Reception AP', ip: '192.0.2.20', patch: 'R1 PP1 T03' },
+        12: { connected: 'Room outlet', ip: ' 192.0.2.20 ' },
+        4: { name: 'Desk 1A' },
+      } },
+      { id: 'edge', port_data: { 1: { ip: '192.0.2.30' } } },
+      null,
+    ],
+  };
+  const index = portmapIndex(doc);
+  assert.deepEqual(index.get('192.0.2.20').map(placeText), ['Reception AP // Core switch · 03 // R1 PP1 T03', 'Room outlet // Core switch · 12']);
+  assert.deepEqual(index.get('192.0.2.30').map(placeText), ['edge · 01']);
+  assert.equal(index.size, 2);
+  assert.equal(portmapIndex({}).size, 0);
+  assert.equal(portmapIndex(null).size, 0);
+});
+
+test('focus comes from #focus= and only takes host-like text', () => {
+  assert.equal(focusOf('#focus=192.0.2.20'), '192.0.2.20');
+  assert.equal(focusOf('#focus=192.0.2.20&name=availability'), '192.0.2.20');
+  assert.equal(focusOf('#focus=%3Cb%3E'), '');
+  assert.equal(focusOf('#host=192.0.2.20'), '');
+  assert.equal(focusOf(''), '');
+});
+
+test('adding a host appends one line with a short label', () => {
+  assert.equal(withLine('', '192.0.2.20', 'Reception AP'), '192.0.2.20  Reception AP\n');
+  assert.equal(withLine('# hosts\n10.0.0.1', '192.0.2.20', ''), '# hosts\n10.0.0.1\n192.0.2.20\n');
+  assert.equal(withLine('a\n', 'b', '  two\nlines  '), 'a\nb  two lines\n');
+});
+
+test('the hub link and portmap names only apply under a prefix', () => {
+  assert.equal(onHub('/'), false);
+  assert.equal(onHub('/index.html'), false);
+  assert.equal(onHub('/netaudit/'), true);
+  assert.equal(onHub('/netaudit/index.html'), true);
+});
