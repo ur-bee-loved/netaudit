@@ -61,10 +61,11 @@
     <section class="panel" aria-labelledby="hosts-title" id="hosts-panel" hidden>
       <header class="panel__head">
         <h2 class="panel__title" id="hosts-title">Hosts</h2>
+        <button class="btn btn--small help-btn" type="button" data-help="hosts" aria-haspopup="dialog" hidden>Format</button>
         <span class="state" id="hosts-state" data-state="idle" role="status">LOADING</span>
       </header>
       <div class="panel__body">
-        <p class="hint">One host per line: an IP address or a name, then an optional label. Lines starting with # are comments. fping pings every host in the first list all the time; mtr traces the route to the hosts in the second. The third list checks ports every minute: host:port or host:port/probe, where the probe is tcp (connect only), ssh (reads the banner), tls (handshake), http (GET /) or https; without one, 22 is ssh, 80 and 8080 http, 443 https, 8883 tls, the rest tcp.</p>
+        <p class="hint">One host per line, then an optional label; # starts a comment.</p>
         <div class="hosts">
           <label class="field">
             <span class="field__label">fping // <span id="h-fping-file">targets.txt</span> <span class="field__count" id="h-fping-count"></span></span>
@@ -93,6 +94,7 @@
     <section class="panel" aria-labelledby="board-title" id="board-panel" hidden>
       <header class="panel__head">
         <h2 class="panel__title" id="board-title">Last 60 minutes</h2>
+        <button class="btn btn--small help-btn" type="button" data-help="board" aria-haspopup="dialog" hidden>How to read</button>
         <span class="panel__meta" id="board-meta"></span>
       </header>
       <div class="panel__body">
@@ -102,7 +104,6 @@
           <li><span class="cell" data-s="down"></span><span class="state" data-state="error">down</span></li>
           <li><span class="cell" data-s="none"></span><span class="state" data-state="idle">no data</span></li>
         </ul>
-        <p class="hint">One mark per minute, newest on the right; the taller the mark, the worse the minute. Point at a strip, or focus it and use the arrow keys, for that minute's figures. The line above each strip is the latency: ping average, or the TCP connect time of a port.</p>
         <h3 class="group-title" id="board-ping-title">Ping</h3>
         <div class="board" id="board-ping" aria-labelledby="board-ping-title"></div>
         <h3 class="group-title" id="board-ports-title">Ports</h3>
@@ -123,6 +124,7 @@
     <section class="panel" aria-labelledby="report-title">
       <header class="panel__head">
         <h2 class="panel__title" id="report-title">Report</h2>
+        <button class="btn btn--small help-btn" type="button" data-help="report" aria-haspopup="dialog" hidden>Columns</button>
         <span class="state" id="report-state" data-state="idle" role="status">IDLE</span>
       </header>
       <div class="panel__body">
@@ -167,6 +169,10 @@
           </div>
         </form>
         <p class="hint" id="report-desc"></p>
+        <details class="usage" id="usage" open hidden>
+          <summary class="usage__summary">Usage</summary>
+          <div class="scroll"><table class="data usage__table" id="usage-table"></table></div>
+        </details>
         <div class="result-meta" id="result-meta"></div>
         <figure class="chart" id="result-chart" hidden></figure>
         <div class="scroll" id="result"></div>
@@ -175,6 +181,14 @@
 
     <noscript><p class="notice">This page reads the database with a script. Without it, use the command line: netaudit report.</p></noscript>
   </main>
+
+  <dialog class="dialog" id="help" aria-labelledby="help-title">
+    <header class="dialog__head">
+      <h2 class="panel__title" id="help-title"></h2>
+      <button class="btn btn--small" type="button" id="help-close">Close</button>
+    </header>
+    <div class="dialog__body" id="help-body"></div>
+  </dialog>
 
   <div class="tip" id="tip" role="tooltip" hidden></div>
   <footer class="foot" id="foot"></footer>

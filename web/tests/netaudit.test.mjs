@@ -134,3 +134,24 @@ test('the hub link and portmap names only apply under a prefix', () => {
   assert.equal(onHub('/netaudit/'), true);
   assert.equal(onHub('/netaudit/index.html'), true);
 });
+
+import { readFileSync } from 'node:fs';
+import { columnHelp, paramsFor } from '../js/netaudit.js';
+
+const HELP = JSON.parse(readFileSync(new URL('../help.json', import.meta.url), 'utf8'));
+
+test('column help is looked up per report', () => {
+  assert.match(columnHelp(HELP, 'availability', 'up_minutes_pct'), /100% loss/);
+  assert.equal(columnHelp(HELP, 'availability', 'nope'), '');
+  assert.equal(columnHelp(null, 'availability', 'host'), '');
+});
+
+test('parameters shown follow the report', () => {
+  const labels = (name, requires = []) => paramsFor(HELP, { name, requires }).map(([l]) => l);
+  assert.ok(!labels('availability').includes('Spike ms'));
+  assert.ok(labels('latency').includes('Spike ms') && !labels('latency').includes('Min share %'));
+  assert.ok(labels('correlated_events').includes('Min share %'));
+  const host = paramsFor(HELP, { name: 'host_timeline', requires: ['host'] }).find(([l]) => l === 'Host');
+  assert.match(host[1], /Required by this report/);
+  assert.deepEqual(paramsFor(null, { name: 'x', requires: [] }), []);
+});
