@@ -7,6 +7,7 @@
 const $ = (id) => document.getElementById(id);
 const pad = (n) => String(n).padStart(2, '0');
 const TZ_KEY = 'netaudit.tz';
+const USAGE_KEY = 'netaudit.usage';
 
 const ui = {
   tz: 'br',
@@ -22,6 +23,7 @@ const ui = {
   board: null,
   focus: '',
   portmap: null,
+  help: null,
 };
 
 const LISTS = ['fping', 'mtr', 'ports'];
@@ -122,9 +124,11 @@ function cell(column, value) {
     places.length ? el('span', { class: 'where' }, places.map((p) => p.what || p.where).join(' + ')) : null);
 }
 
-function table(columns, rows) {
+function table(columns, rows, report) {
   return el('table', { class: 'data' },
-    el('thead', {}, el('tr', {}, ...columns.map((c) => el('th', { scope: 'col', class: c.kind === 'number' ? 'num' : null }, c.name)))),
+    el('thead', {}, el('tr', {}, ...columns.map((c) => el('th', {
+      scope: 'col', class: c.kind === 'number' ? 'num' : null, title: columnHelp(ui.help, report, c.name) || null,
+    }, c.name)))),
     el('tbody', {}, ...rows.map((r) => el('tr', {}, ...r.map((v, i) => cell(columns[i], v))))));
 }
 
@@ -233,7 +237,8 @@ function currentReport() {
 
 function onReportChange() {
   const report = currentReport();
-  $('report-desc').textContent = report ? report.description : '';
+  $('report-desc').textContent = report && !ui.help ? report.description : '';
+  renderUsage();
   const name = report?.name ?? '';
   $('w-spike').hidden = !['latency', 'correlated_events'].includes(name);
   $('w-share').hidden = name !== 'correlated_events';
@@ -302,7 +307,7 @@ async function runReport() {
     ];
     if (data.truncated) meta.push(el('span', { class: 'warn' }, `first ${data.max_rows} rows only; narrow it down`));
     $('result-meta').replaceChildren(...meta);
-    $('result').replaceChildren(data.rows.length ? table(data.columns, data.rows) : empty('No rows for these parameters.'));
+    $('result').replaceChildren(data.rows.length ? table(data.columns, data.rows, data.report) : empty('No rows for these parameters.'));
     renderChart(data);
     setState(state, data.rows.length ? 'ok' : 'empty', data.rows.length ? 'DONE' : 'NO ROWS');
     $('csv').disabled = !data.rows.length;
@@ -982,6 +987,126 @@ async function saveHosts() {
   }
 }
 
+// ---------------------------------------------------------------- help
+
+// help.json explains the reports, their columns and parameters, the board
+// and the host lists; tests/test_help.py keeps it in step with sql/.
+
+async function loadHelp() {
+  try {
+    const res = await fetch('help.json', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+    if (res.ok) ui.help = await res.json();
+  } catch {
+    ui.help = null;
+  }
+}
+
+export function columnHelp(help, report, column) {
+  return help?.columns?.[report]?.[column] ?? '';
+}
+
+export function paramsFor(help, report) {
+  const name = report?.name ?? '';
+  const extra = { spike_ms: ['latency', 'correlated_events'], min_share: ['correlated_events'] };
+  return (help?.parameters ?? [])
+    .filter(([, , key]) => !extra[key] || extra[key].includes(name))
+    .map(([label, text, key]) => [label, key && report?.requires.includes(key) ? `${text} Required by this report.` : text]);
+}
+
+function helpTable(head, rows) {
+  return el('div', { class: 'scroll' }, el('table', { class: 'data help' },
+    el('thead', {}, el('tr', {}, ...head.map((h) => el('th', { scope: 'col' }, h)))),
+    el('tbody', {}, ...rows.map((r) => el('tr', {}, ...r.map((v) => el('td', {}, v)))))));
+}
+
+function pickReport(name) {
+  $('f-report').value = name;
+  onReportChange();
+  runReport();
+}
+
+function renderUsage() {
+  const box = $('usage');
+  if (!ui.help || !ui.reports.length) {
+    box.hidden = true;
+    return;
+  }
+  const current = $('f-report').value;
+  const known = new Set(ui.reports.map((r) => r.name));
+  const groups = ui.help.groups.map(([title, names]) => [title, names.filter((n) => known.has(n))]);
+  const listed = new Set(groups.flatMap(([, names]) => names));
+  const other = ui.reports.filter((r) => !listed.has(r.name)).map((r) => r.name);
+  if (other.length) groups.push(['Other', other]);
+  const rows = [];
+  for (const [title, names] of groups) {
+    if (!names.length) continue;
+    rows.push(el('tr', { class: 'usage__group' }, el('th', { scope: 'rowgroup', colspan: '2' }, title)));
+    for (const name of names) {
+      const info = ui.help.reports[name] ?? { use: ui.reports.find((r) => r.name === name)?.description ?? '', needs: '' };
+      const pick = el('button', { class: 'pick', type: 'button', 'aria-label': `Run ${name.replaceAll('_', ' ')}` }, name.replaceAll('_', ' '));
+      pick.addEventListener('click', () => pickReport(name));
+      rows.push(el('tr', { 'aria-current': name === current ? 'true' : null },
+        el('td', {}, pick), el('td', {}, info.use, info.needs ? el('span', { class: 'usage__needs' }, `needs ${info.needs}`) : null)));
+    }
+  }
+  $('usage-table').replaceChildren(
+    el('thead', {}, el('tr', {}, el('th', { scope: 'col' }, 'report'), el('th', { scope: 'col' }, 'answers'))),
+    el('tbody', {}, ...rows));
+  box.hidden = false;
+}
+
+function openHelp(kind) {
+  const help = ui.help;
+  if (!help) return;
+  const body = [];
+  let title = '';
+  if (kind === 'report') {
+    const report = currentReport();
+    const name = report?.name ?? '';
+    title = name.replaceAll('_', ' ');
+    if (help.reports[name]) body.push(el('p', { class: 'hint' }, help.reports[name].use));
+    const columns = Object.entries(help.columns[name] ?? {});
+    if (columns.length) body.push(el('h3', { class: 'group-title' }, 'Columns'), helpTable(['column', 'meaning'], columns));
+    body.push(el('h3', { class: 'group-title' }, 'Parameters'), helpTable(['parameter', 'meaning'], paramsFor(help, report)));
+    if (name.startsWith('port')) body.push(el('h3', { class: 'group-title' }, 'Results'), helpTable(['result', 'meaning'], help.results));
+  } else if (kind === 'board') {
+    title = 'Reading the board';
+    body.push(helpTable(['', 'meaning'], help.board));
+  } else if (kind === 'hosts') {
+    title = 'Host lists';
+    body.push(helpTable(['', 'meaning'], help.lists),
+      el('h3', { class: 'group-title' }, 'Probes'), helpTable(['probe', 'checks', 'default for port'], help.probes));
+  }
+  $('help-title').textContent = title;
+  $('help-body').replaceChildren(...body);
+  $('help').showModal();
+}
+
+function wireHelp() {
+  const dialog = $('help');
+  $('help-close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+  for (const button of document.querySelectorAll('[data-help]')) {
+    button.hidden = !ui.help;
+    button.addEventListener('click', () => openHelp(button.dataset.help));
+  }
+  const usage = $('usage');
+  try {
+    if (localStorage.getItem(USAGE_KEY) === 'closed') usage.open = false;
+  } catch {
+    // Without storage the table starts open.
+  }
+  usage.addEventListener('toggle', () => {
+    try {
+      localStorage.setItem(USAGE_KEY, usage.open ? 'open' : 'closed');
+    } catch {
+      // Private windows may refuse storage.
+    }
+  });
+}
+
 // ---------------------------------------------------------------- start
 
 function storedTz() {
@@ -1018,6 +1143,7 @@ async function main() {
     return;
   }
   const portmapReady = loadPortmap();
+  const helpReady = loadHelp();
   ui.focus = focusOf(location.hash);
   setPlaceholders();
   $('mon-start').addEventListener('click', () => askMonitor('start'));
@@ -1062,6 +1188,8 @@ async function main() {
   }
   const { reports } = await api('reports');
   ui.reports = reports;
+  await helpReady;
+  wireHelp();
   $('f-report').replaceChildren(...reports.map((r) => el('option', { value: r.name }, r.name.replaceAll('_', ' '))));
   if (reports.some((r) => r.name === 'availability')) $('f-report').value = 'availability';
   $('f-report').addEventListener('change', onReportChange);

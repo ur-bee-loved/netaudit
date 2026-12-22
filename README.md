@@ -31,7 +31,7 @@ unless `--home DIR` or `NW_HOME` says otherwise:
 netaudit/
   netaudit.py
   server.py                          web viewer (see "Web viewer")
-  web/                               its page, in the SPRAWL design system
+  web/                               its page, in the SPRAWL design system; help.json explains reports and columns
   deploy/                            systemd unit and installer for the Pi hub
   sql/*.sql                          reports (always next to the script)
   targets.txt, mtr_targets.txt       your hosts (git-ignored)
@@ -186,6 +186,15 @@ between Brazil time and UTC, and downloads the result as CSV. The address
 keeps the report and its parameters (`#name=outages&audit=latest`), so a view
 can be bookmarked. Loss columns carry a signal and a glyph: `◆` partial loss
 or an outage count, `✕` total loss.
+
+Under the report form, a **Usage** table lists every report with the question
+it answers and what it needs; clicking a name runs it, and the table folds
+away (the browser remembers). **Columns** in the report's header opens the
+meaning of each column of the chosen report, its parameters and, for port
+reports, how a check can end; pointing at a column heading shows the same
+text. **Format** (Hosts) and **How to read** (the board) open the same kind of
+table. All of it comes from `web/help.json`; `tests/test_help.py` fails when a
+report or a column in `sql/` has no entry there, so a new report needs one.
 
 ### The board
 

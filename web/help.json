@@ -1,0 +1,324 @@
+{
+  "groups": [
+    [
+      "Ping",
+      [
+        "availability",
+        "packet_loss",
+        "latency",
+        "outages",
+        "host_timeline",
+        "correlated_events",
+        "audit_compare"
+      ]
+    ],
+    [
+      "Route",
+      [
+        "mtr_hops"
+      ]
+    ],
+    [
+      "Ports",
+      [
+        "ports",
+        "port_outages",
+        "port_timeline"
+      ]
+    ]
+  ],
+  "reports": {
+    "availability": {
+      "use": "Was each host reachable, and how cleanly?",
+      "needs": ""
+    },
+    "packet_loss": {
+      "use": "How many pings were lost, and was it partial loss or the host gone?",
+      "needs": ""
+    },
+    "latency": {
+      "use": "How fast each host answered: a typical minute, bad minutes, spikes.",
+      "needs": ""
+    },
+    "outages": {
+      "use": "Every stretch of minutes in which a host was fully down.",
+      "needs": ""
+    },
+    "host_timeline": {
+      "use": "One host, minute by minute, drawn as a chart.",
+      "needs": "a host"
+    },
+    "correlated_events": {
+      "use": "Minutes when many hosts failed at once: a cause near the monitoring machine.",
+      "needs": "2 or more hosts"
+    },
+    "audit_compare": {
+      "use": "One line per audit, to compare periods.",
+      "needs": ""
+    },
+    "mtr_hops": {
+      "use": "Where along the route loss or delay starts.",
+      "needs": "the mtr list"
+    },
+    "ports": {
+      "use": "Per port check: the share that was up, and how the others ended.",
+      "needs": "the ports list"
+    },
+    "port_outages": {
+      "use": "Every stretch of port checks that were not up.",
+      "needs": "the ports list"
+    },
+    "port_timeline": {
+      "use": "One port check, check by check, drawn as a chart.",
+      "needs": "a host, or host:port/probe"
+    }
+  },
+  "columns": {
+    "audit_compare": {
+      "auditId": "Audit number.",
+      "created": "When the audit was started.",
+      "first": "First recording.",
+      "last": "Last recording.",
+      "hosts": "Hosts measured.",
+      "host_minutes": "One-minute summaries, all hosts together.",
+      "pings_sent": "Pings sent, all hosts together.",
+      "packet_loss_pct": "Lost out of sent, all hosts together.",
+      "clean_minutes_pct": "Share of host-minutes with no loss.",
+      "down_minutes": "Host-minutes at 100% loss.",
+      "mean_rtt_ms": "Average round-trip time, weighted by pings received.",
+      "worst_rtt_ms": "Slowest single ping."
+    },
+    "availability": {
+      "host": "Host as written in the ping list.",
+      "minutes": "Minutes with a ping summary for the host (one row a minute).",
+      "up_minutes_pct": "Share of minutes not at 100% loss: the host answered at least once.",
+      "clean_minutes_pct": "Share of minutes with no loss at all; one lost ping spoils the minute.",
+      "delivery_pct": "Pings received out of pings sent.",
+      "down_minutes": "Minutes at 100% loss.",
+      "outages": "Separate stretches of consecutive down minutes.",
+      "longest_outage_min": "Length of the longest stretch, in minutes."
+    },
+    "correlated_events": {
+      "auditId": "Audit number.",
+      "time": "Minute of the summary, in the zone chosen under Times.",
+      "hosts": "Hosts measured in that minute.",
+      "affected": "Hosts with loss or a spike.",
+      "with_loss": "Hosts with loss.",
+      "with_spike": "Hosts whose slowest ping reached Spike ms.",
+      "affected_hosts": "Which hosts were affected."
+    },
+    "host_timeline": {
+      "auditId": "Audit number.",
+      "time": "Minute of the summary, in the zone chosen under Times.",
+      "sent": "Pings sent in the minute.",
+      "recv": "Pings answered in the minute.",
+      "loss_pct": "Share lost in the minute, rounded by fping to a whole percent.",
+      "min_ms": "Fastest ping in the minute.",
+      "avg_ms": "Average ping in the minute.",
+      "max_ms": "Slowest ping in the minute."
+    },
+    "latency": {
+      "host": "Host as written in the ping list.",
+      "minutes": "Minutes with a ping summary for the host (one row a minute).",
+      "best_ms": "Fastest single ping.",
+      "p50_ms": "Median of the per-minute averages: a typical minute.",
+      "p95_ms": "The minute average that 95% of minutes stay under: the bad minutes.",
+      "p99_ms": "The minute average that 99% of minutes stay under: the worst minutes.",
+      "mean_ms": "Average, each minute weighted by the pings it received.",
+      "sd_ms": "How much the minute averages vary (standard deviation); not formal jitter.",
+      "worst_ms": "Slowest single ping.",
+      "spike_minutes": "Minutes whose slowest ping reached Spike ms."
+    },
+    "mtr_hops": {
+      "target": "The traced host.",
+      "hop": "Position on the route; 1 is the first router.",
+      "ips": "Addresses seen at the hop; more than one means the route changed.",
+      "runs": "mtr runs that reached the hop (one every 15 minutes by default).",
+      "mean_loss_pct": "Average loss at the hop. Loss that stops at the next hop is usually a router slow to answer mtr; loss that carries on to the end is real.",
+      "mean_avg_ms": "Average latency at the hop.",
+      "worst_ms": "Slowest answer at the hop."
+    },
+    "outages": {
+      "auditId": "Audit number.",
+      "host": "Host as written in the ping list.",
+      "start": "First down minute.",
+      "end": "Last down minute.",
+      "minutes": "How long the outage lasted.",
+      "still_down_at_end": "yes: it was still failing at the last recording of the audit."
+    },
+    "packet_loss": {
+      "host": "Host as written in the ping list.",
+      "minutes": "Minutes with a ping summary for the host (one row a minute).",
+      "pings_sent": "Pings sent (about 60 a minute).",
+      "pings_lost": "Pings that got no answer.",
+      "packet_loss_pct": "Lost out of sent, exact.",
+      "lossy_minutes": "Minutes with any loss.",
+      "lossy_minutes_pct": "Share of minutes with any loss.",
+      "partial_loss_minutes": "Minutes with some loss but not all: a degraded link.",
+      "down_minutes": "Minutes at 100% loss.",
+      "worst_minute_loss_pct": "Loss in the worst minute."
+    },
+    "port_outages": {
+      "auditId": "Audit number.",
+      "target": "Port check, written as host:port/probe.",
+      "start": "First failed check.",
+      "end": "Last failed check.",
+      "checks": "How many checks the stretch lasted.",
+      "results": "How those checks ended.",
+      "still_down_at_end": "yes: it was still failing at the last recording of the audit."
+    },
+    "port_timeline": {
+      "auditId": "Audit number.",
+      "time": "Minute of the summary, in the zone chosen under Times.",
+      "target": "Port check, written as host:port/probe.",
+      "result": "How the check ended (see Results).",
+      "connect_ms": "TCP connect time; empty when there was no connection.",
+      "check_ms": "Whole check, probe included.",
+      "detail": "What the probe saw: HTTP status, TLS version, SSH banner, or the error."
+    },
+    "ports": {
+      "target": "Port check, written as host:port/probe.",
+      "checks": "Port checks counted (one a minute).",
+      "up_pct": "Share of checks that were up.",
+      "errors": "Checks that ended in error.",
+      "refused": "Checks refused.",
+      "timeouts": "Checks that timed out.",
+      "unreachable": "Checks that found no route or name.",
+      "connect_p50_ms": "Typical TCP connect time (up checks only).",
+      "connect_p95_ms": "TCP connect time that 95% of up checks stay under.",
+      "check_mean_ms": "Average time for the whole check, probe included (up checks only).",
+      "last_result": "How the latest check ended, with its detail."
+    }
+  },
+  "parameters": [
+    [
+      "Report",
+      "Which report runs.",
+      ""
+    ],
+    [
+      "Audit",
+      "Latest, All audits, or one audit.",
+      ""
+    ],
+    [
+      "Host",
+      "Only this host. For port reports, the host or a whole host:port/probe; for mtr_hops, the traced host.",
+      "host"
+    ],
+    [
+      "Since",
+      "Start of the period, included. Read in the zone chosen under Times.",
+      ""
+    ],
+    [
+      "Until",
+      "End of the period, not included. A date alone includes that whole day.",
+      ""
+    ],
+    [
+      "Spike ms",
+      "A minute is a spike when its slowest ping reaches this. Default 500.",
+      "spike_ms"
+    ],
+    [
+      "Min share %",
+      "Share of hosts that must be hit in the same minute. Default 50.",
+      "min_share"
+    ],
+    [
+      "Times",
+      "BR or UTC: the zone of the times shown and of Since and Until.",
+      ""
+    ]
+  ],
+  "results": [
+    [
+      "up",
+      "Connected, and the probe got the answer it expects. An HTTP 4xx counts as up: the service answered."
+    ],
+    [
+      "error",
+      "Connected, then the probe failed: not an SSH banner, a failed TLS handshake, HTTP 5xx, or silence."
+    ],
+    [
+      "refused",
+      "The host answered, but nothing listens on that port."
+    ],
+    [
+      "timeout",
+      "No answer at all within the timeout (5 s by default)."
+    ],
+    [
+      "unreachable",
+      "No route to the host, or the name did not resolve."
+    ]
+  ],
+  "board": [
+    [
+      "Mark",
+      "One per minute, newest on the right. The taller the mark, the worse the minute."
+    ],
+    [
+      "Line",
+      "Latency above the strip: the ping average, or the TCP connect time of a port."
+    ],
+    [
+      "Figures",
+      "Point at a strip, or focus it and use the arrow keys, for that minute's numbers."
+    ],
+    [
+      "Up %",
+      "Share of the last 60 minutes that were up."
+    ]
+  ],
+  "lists": [
+    [
+      "Line",
+      "A host (IP or name), then an optional label. Lines starting with # are comments."
+    ],
+    [
+      "fping",
+      "Pinged once a second, all the time; one summary a minute."
+    ],
+    [
+      "mtr",
+      "Route traced every 15 minutes."
+    ],
+    [
+      "ports",
+      "host:port or host:port/probe, checked every minute."
+    ],
+    [
+      "Saving",
+      "The running audit keeps the lists it started with; stop and start it to use new ones."
+    ]
+  ],
+  "probes": [
+    [
+      "tcp",
+      "Connect only.",
+      "any other port"
+    ],
+    [
+      "ssh",
+      "Reads the SSH banner.",
+      "22"
+    ],
+    [
+      "tls",
+      "TLS handshake.",
+      "8883"
+    ],
+    [
+      "http",
+      "GET /, reads the status.",
+      "80, 8080"
+    ],
+    [
+      "https",
+      "TLS, then GET /.",
+      "443, 8443"
+    ]
+  ]
+}
